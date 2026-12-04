@@ -1,0 +1,67 @@
+# Secrets, tokens & personal local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+user_settings.json
+
+# Virtual environments
+.venv/
+.build_cpu_venv/
+venv/
+env/
+ENV/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+*.egg-info/
+
+# Downloaded TTS models, HuggingFace caches & user cloned voices
+models/
+VoiceModels/
+*.onnx
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.wav
+*.mp3
+*.ogg
+*.flac
+*.m4a
+
+# Proprietary third-party VB-Cable driver archive/binaries (downloaded at setup time)
+scripts/vbcable/
+
+# Build outputs & generated icon copies
+dist/
+build/
+*.spec
+app/kokoro.ico
+app/cloner.ico
+app/checkmark.png
+app/chevron_down.png
+app/chevron_up.png
+
+# Runtime logs
+*.log
+
+# Local IDE, agent skills, sync helpers & OS metadata
+.agents/
+.vscode/
+.idea/
+sync_to_github.py
+sync_to_github.bat
+GITHUB_UPDATE_GUIDE.md
+ZHANULVOICE_GITHUB_DESIGN_BRIEF.md
+ZhanulVoice-github-pack/
+.DS_Store
+Thumbs.db
+desktop.ini

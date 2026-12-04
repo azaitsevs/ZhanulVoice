@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import gc
+import re
+import threading
+from pathlib import Path
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
+
+import numpy as np
+import soundfile as sf
+
+from app.config import QWEN_06B_MODELS_ROOT, QWEN_MODELS_ROOT
+from app.pocket_engine import POCKET_CLONED_DIR
+from app.tts_engine import _split_chunks, preprocess_text
+from app.voice_fx import _phase_vocoder_stretch, normalize_voice_level
+
+QWEN_MODELS_DIR = QWEN_MODELS_ROOT
+QWEN_06B_MODELS_DIR = QWEN_06B_MODELS_ROOT
+QWEN_VOICES_DIR = QWEN_MODELS_DIR / "voices"
+
+SAMPLE_RATE = 24000
+_CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+
+
+class Qwen3TtsEngine:
+    """100% offline Qwen3-TTS-12Hz-1.7B-Base voice cloning engine (GPU CUDA / CPU).
+
+    Shares cloned voice samples with xVibePocketTTS (`models/pocket-tts/cloned_voices/`)
+    and also scans `models/qwen3-tts/voices/`.
+    If a matching `<name>.txt` transcript exists beside `<name>.wav`, automatically
+    enables full ICL voice cloning (`x_vector_only_mode=False`); otherwise uses
+    fast `x_vector_only_mode=True` with zero transcript required.
+    """
+
+    engine_id = "qwen3_tts"
+    display_name = "Qwen3-TTS 1.7B (Топ-клон голоса, GPU CUDA)"
+
+    def __init__(
+        self,
+        models_dir: Path = QWEN_MODELS_DIR,
+        engine_id: str = "qwen3_tts",
+        display_name: str = "Qwen3-TTS 1.7B",
+    ):
+        self.models_dir = Path(models_dir)
+        self.engine_id = engine_id
+        self.display_name = display_name
+        self.voices_dir = QWEN_VOICES_DIR
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
+        POCKET_CLONED_DIR.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._model = None
+        self._prompt_cache: Dict[str, object] = {}
+        self._ready = False
+        self._preferred_device: str = "gpu"
+        self.active_provider: str = "GPU CUDA"
+
+    @property
+    def is_ready(self) -> bool:
+        return self._ready and self._model is not None
+
+    def is_installed(self) -> bool:
+        return (self.models_dir / "model.safetensors").exists() and (
+            self.models_dir / "speech_tokenizer" / "model.safetensors"
+        ).exists()
+
+    def set_device(self, device: str) -> None:
+        dev = "cpu" if str(device).lower() == "cpu" else "gpu"
+        with self._lock:
+            if dev == self._preferred_device:
+                return
+            self._preferred_device = dev
+            if self._model is not None:
+                # Reload cleanly with matching dtype (bf16 on CUDA, fp32 on CPU)
+                self.unload()
+                self.load()
+            else:
+                self.active_provider = "CPU" if dev == "cpu" else "GPU CUDA"
+
+    def unload(self) -> None:
+        """Free ~4.3 GB GPU VRAM immediately when switching back to lighter engines."""
+        with self._lock:
+            self._prompt_cache.clear()
+            if self._model is not None:
+                try:
+                    del self._model
+                except Exception:
+                    pass
+                self._model = None
+            self._ready = False
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def discover_voices(self) -> Dict[str, Dict[str, str]]:
+        POCKET_CLONED_DIR.mkdir(parents=True, exist_ok=True)
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
+        voices: Dict[str, Dict[str, str]] = {}
+
+        # Primary: shared cloned voices folder used by KokoroVoice Cloner
+        for folder in (POCKET_CLONED_DIR, self.voices_dir):
+            for ext in ("*.wav", "*.mp3", "*.ogg", "*.flac"):
+                for p in sorted(folder.glob(ext)):
+                    if p.name.startswith("."):
+                        continue
+                    key = f"clone:{p.stem}"
+                    if key in voices:
+                        continue
+                    txt_path = p.with_suffix(".txt")
+                    has_txt = txt_path.exists() and bool(txt_path.read_text(encoding="utf-8", errors="ignore").strip())
+                    from app.i18n import tr
+                    tag = "Qwen3 ICL" if has_txt else tr("voice_tag_qwen_clone")
+                    voices[key] = {
+                        "label": f"{p.stem} ({tag})",
+                        "path": str(p),
+                        "txt_path": str(txt_path) if has_txt else "",
+                    }
+        return voices
+
+    def load(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
+        with self._lock:
+            if self.is_ready:
+                return
+            if not self.is_installed():
+                raise FileNotFoundError(
+                    f"Веса Qwen3-TTS не найдены в {self.models_dir}"
+                )
+
+            import torch
+            from qwen_tts import Qwen3TTSModel
+
+            use_cuda = self._preferred_device == "gpu" and torch.cuda.is_available()
+            device_map = "cuda:0" if use_cuda else "cpu"
+            dtype = torch.bfloat16 if use_cuda else torch.float32
+            mode_lbl = "GPU CUDA (bf16)" if use_cuda else "CPU (fp32)"
+
+            if progress_cb:
+                progress_cb(f"Загрузка {self.display_name} ({mode_lbl})...")
+
+            if use_cuda:
+                gc.collect()
+                torch.cuda.empty_cache()
+
+            self._model = Qwen3TTSModel.from_pretrained(
+                str(self.models_dir),
+                device_map=device_map,
+                dtype=dtype,
+                attn_implementation="sdpa",
+            )
+            self._prompt_cache.clear()
+            self.active_provider = "GPU CUDA" if use_cuda else "CPU"
+            self._ready = True
+            if progress_cb:
+                progress_cb(f"{self.display_name} готов ({self.active_provider})!")
+
+    def _get_clone_prompt(self, voice_key: str):
+        voices = self.discover_voices()
+        if not voices:
+            raise RuntimeError(
+                "Для Qwen3-TTS 1.7B Base нужен хотя бы один образец голоса (.wav).\n"
+                "Добавьте клон через «+ Клон голоса» или KokoroVoice Cloner!"
+            )
+        if voice_key not in voices:
+            voice_key = next(iter(voices))
+
+        meta = voices[voice_key]
+        path = Path(meta["path"])
+        txt_path = Path(meta["txt_path"]) if meta.get("txt_path") else None
+
+        wav_mtime = path.stat().st_mtime_ns
+        txt_mtime = txt_path.stat().st_mtime_ns if (txt_path and txt_path.exists()) else 0
+        cache_key = f"{voice_key}:{wav_mtime}:{txt_mtime}:{self.active_provider}"
+
+        if cache_key in self._prompt_cache:
+            return self._prompt_cache[cache_key]
+        # Bounded prompt cache (max 8 entries) to prevent CUDA VRAM growth
+        for old_k in [k for k in self._prompt_cache if k.startswith(f"{voice_key}:")]:
+            self._prompt_cache.pop(old_k, None)
+        while len(self._prompt_cache) >= 8:
+            self._prompt_cache.pop(next(iter(self._prompt_cache)), None)
+        # Load audio cleanly as (mono_float32, sr) tuple so qwen_tts never needs ffmpeg/sox
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        mono = np.mean(data, axis=1).astype(np.float32)
+        max_samples = int(sr * 20.0)
+        if mono.size > max_samples:
+            mono = mono[:max_samples]
+
+        ref_text = None
+        x_vec_only = True
+        if txt_path and txt_path.exists():
+            txt_content = txt_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if txt_content:
+                ref_text = txt_content
+                x_vec_only = False
+
+        prompt = self._model.create_voice_clone_prompt(
+            ref_audio=(mono, int(sr)),
+            ref_text=ref_text,
+            x_vector_only_mode=x_vec_only,
+        )
+        self._prompt_cache[cache_key] = prompt
+        return self._prompt_cache[cache_key]
+
+    def synthesize_stream(
+        self,
+        text: str,
+        voice: str = "",
+        speed: float = 1.0,
+        ignore_urls: bool = True,
+        expand_slang: bool = False,
+        temperature: float = 0.45,
+    ) -> Iterator[Tuple[np.ndarray, int]]:
+        if not self.is_ready:
+            self.load()
+
+        clean = preprocess_text(
+            text, ignore_urls=ignore_urls, expand_slang=expand_slang, keep_latin=True
+        )
+        if not clean:
+            return
+
+        speed_val = float(np.clip(speed, 0.6, 1.6))
+        temp_val = float(np.clip(temperature, 0.05, 1.4))
+        do_sample = temp_val >= 0.08
+        top_p = 0.85 if temp_val <= 0.60 else 0.95
+        segments = _split_chunks(clean, max_chars=240)
+
+        with self._lock:
+            prompt = self._get_clone_prompt(voice)
+            for seg in segments:
+                if seg and seg[-1] not in ".!?…":
+                    seg = seg + "."
+                # Space-pad very short phrases (< 4 words / <= 14 chars) so neural TTS doesn't mumble them
+                if len(seg.split()) < 4 or len(seg) <= 14:
+                    seg = "    " + seg
+                lang = "Russian" if _CYRILLIC_RE.search(seg) else "Auto"
+                max_toks = max(90, min(700, int(len(seg) * 3.2) + 50))
+                wavs, sr = self._model.generate_voice_clone(
+                    text=seg,
+                    language=lang,
+                    voice_clone_prompt=prompt,
+                    do_sample=do_sample,
+                    temperature=max(0.08, temp_val),
+                    subtalker_temperature=max(0.15, temp_val),
+                    top_p=top_p,
+                    repetition_penalty=1.10,
+                    max_new_tokens=max_toks,
+                )
+                if not wavs:
+                    continue
+                arr = np.asarray(wavs[0], dtype=np.float32).squeeze()
+                if arr.ndim != 1 or arr.size == 0:
+                    continue
+                if abs(speed_val - 1.0) >= 0.04:
+                    arr = _phase_vocoder_stretch(arr, rate=speed_val)
+                yield normalize_voice_level(arr), int(sr)

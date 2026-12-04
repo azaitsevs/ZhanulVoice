@@ -1,0 +1,34 @@
+ZhanulVoice Source-Available License — All Rights Reserved
+
+Copyright (c) 2026 azaitsevs. All Rights Reserved.
+
+1. Personal Use & Inspection
+   You are granted a limited, non-exclusive, non-transferable, revocable license to:
+   - Download and run official releases of ZhanulVoice for personal, non-commercial use.
+   - View the source code in this repository solely for personal inspection, learning,
+     and security verification.
+
+2. Restrictions
+   Without prior written permission from the copyright holder (azaitsevs), you may NOT:
+   - Copy, fork for redistribution, publish, or distribute the source code or compiled
+     binaries (in original or modified form).
+   - Sell, rent, lease, sublicense, or use any part of ZhanulVoice in a commercial,
+     paid, ad-supported, or competing software product or service.
+   - Remove or alter any copyright notices, branding, or attribution.
+
+3. Reservation of Rights
+   All rights not expressly granted herein are strictly reserved by the copyright holder,
+   including the exclusive right to distribute, license, and monetize current and future
+   versions of ZhanulVoice.
+
+4. Third-Party Components
+   - Qt / PySide6 runtime libraries are dynamically linked under the GNU LGPL v3 license.
+   - Inter font is distributed under the SIL Open Font License 1.1.
+   - External neural network weights (HuggingFace) and VB-Audio Virtual Cable are third-party
+     products downloaded directly by the user under their respective licenses.
+
+5. Disclaimer
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+   PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY
+   CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
