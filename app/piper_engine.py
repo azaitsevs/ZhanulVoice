@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 import numpy as np
 
 from app.config import PIPER_MODELS_ROOT
+from app.cpu_scheduler import get_cpu_scheduler
 from app.tts_engine import _get_ort, _split_chunks, preprocess_text
 from app.voice_fx import normalize_voice_level
 
@@ -47,6 +48,12 @@ class PiperOnnxEngine:
             self._preferred_device = dev
             self._sessions.clear()
             self.active_provider = "CPU" if dev == "cpu" else "GPU CUDA"
+
+    def reset_cpu_sessions(self) -> None:
+        """Clear cached CPU ONNX sessions so updated Smart CPU thread counts apply immediately."""
+        with self._lock:
+            if self._preferred_device == "cpu" or self.active_provider == "CPU":
+                self._sessions.clear()
 
     @property
     def is_ready(self) -> bool:
@@ -107,7 +114,7 @@ class PiperOnnxEngine:
             meta = voices[voice_key]
             cfg = json.loads(Path(meta["cfg_path"]).read_text(encoding="utf-8"))
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
+            get_cpu_scheduler().configure_ort_session_options(opts)
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
             avail = ort.get_available_providers()
@@ -192,8 +199,11 @@ class PiperOnnxEngine:
                     cpu_key = f"{resolved_key}__cpu"
                     if cpu_key not in self._sessions:
                         ort = _get_ort()
+                        fb_opts = ort.SessionOptions()
+                        get_cpu_scheduler().configure_ort_session_options(fb_opts)
                         self._sessions[cpu_key] = ort.InferenceSession(
                             self.discover_voices()[resolved_key]["onnx_path"],
+                            sess_options=fb_opts,
                             providers=["CPUExecutionProvider"],
                         )
                     wav = np.asarray(self._sessions[cpu_key].run(None, inputs)[0], dtype=np.float32).squeeze()

@@ -57,6 +57,7 @@ DEFAULT_PHRASES = [
 class AppConfig:
     engine_id: str = "pocket_tts"  # pocket_tts | kokoro_ru | qwen3_tts_06b | qwen3_tts | piper_onnx
     compute_device: str = "gpu"  # gpu | cpu
+    cpu_smart_mode: str = "auto"  # auto (free cores) | eco (max game FPS) | off (all cores)
     voice: str = "male_deep"  # male_deep, female_silky, dima, sveta, or cloned voice name
     speed: float = 1.0
     pitch_semitones: float = 0.0  # -6.0 .. +6.0 semitones

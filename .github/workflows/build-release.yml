@@ -1,0 +1,115 @@
+name: Build & Verify ZhanulVoice (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Optional version override (e.g. 1.1.0; empty = use installer.iss)"
+        required: false
+        default: ""
+  push:
+    branches: ["main"]
+    paths:
+      - "app/**"
+      - "scripts/**"
+      - "icon/**"
+      - "requirements.txt"
+      - "build_release_exe.py"
+      - "installer.iss"
+      - ".github/workflows/build-release.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    name: Build ZhanulVoice-Setup.exe from Source
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python source syntax (all app/*.py)
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "app" -Filter "*.py"
+          foreach ($f in $files) {
+            python -m py_compile $f.FullName
+          }
+          Write-Host "Verified $($files.Count) Python modules cleanly."
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Found Inno Setup: $found"
+          }
+
+      - name: Build ZhanulVoice.exe & ZhanulVoice-Setup.exe from open source
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          ZHANUL_REGEN_ICO: "0"
+          ZHANUL_APP_VERSION: ${{ inputs.app_version != '' && inputs.app_version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
+        run: |
+          python build_release_exe.py
+
+      - name: Generate SHA-256 Checksum
+        shell: pwsh
+        run: |
+          $setup = "dist\ZhanulVoice-Setup.exe"
+          if (-not (Test-Path $setup)) {
+            throw "Expected installer not found: $setup"
+          }
+          $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLower()
+          "$hash  ZhanulVoice-Setup.exe" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          $mb = [math]::Round((Get-Item $setup).Length / 1MB, 2)
+          Write-Host "Built ZhanulVoice-Setup.exe ($mb MB)"
+          Write-Host "SHA256: $hash"
+
+      - name: Generate Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/ZhanulVoice-Setup.exe"
+
+      - name: Upload Verified Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZhanulVoice-Setup-Windows-x64
+          path: |
+            dist/ZhanulVoice-Setup.exe
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Attach verified installer & checksum to GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist\ZhanulVoice-Setup.exe" "dist\SHA256SUMS.txt" --clobber
+          } else {
+            gh release create $tag "dist\ZhanulVoice-Setup.exe" "dist\SHA256SUMS.txt" --title "ZhanulVoice $tag" --generate-notes
+          }

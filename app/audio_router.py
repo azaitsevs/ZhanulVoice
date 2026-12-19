@@ -871,6 +871,12 @@ class AudioRouter:
         return out, had_lb
 
     def _mixer_loop(self) -> None:
+        # Protect real-time audio mixer thread from Smart CPU synthesis pinning/throttling
+        try:
+            from app.cpu_scheduler import get_cpu_scheduler
+            get_cpu_scheduler().register_protected_current_thread()
+        except Exception:
+            pass
         # Outer reconnect loop supports 24/7 keep-alive on KokoroMicro Input and seamless device changes
         rng = np.random.default_rng()
         hann = np.hanning(BLOCK_SIZE).astype(np.float32)
@@ -900,6 +906,11 @@ class AudioRouter:
 
                     def _mon_writer() -> None:
                         nonlocal mon_failed
+                        try:
+                            from app.cpu_scheduler import get_cpu_scheduler
+                            get_cpu_scheduler().register_protected_current_thread()
+                        except Exception:
+                            pass
                         stream = None
                         try:
                             stream = sd.OutputStream(

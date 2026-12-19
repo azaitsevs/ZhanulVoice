@@ -74,6 +74,7 @@ from app.audio_router import (
     refresh_audio_devices,
 )
 from app.config import APP_DIR, APP_NAME, BASE_DIR, MODELS_DIR, VOICE_MODELS_ROOT, AppConfig
+from app.cpu_scheduler import get_cpu_scheduler
 from app.i18n import (
     get_default_phrases,
     is_default_phrases_list,
@@ -1068,6 +1069,12 @@ class KokoroMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.config = AppConfig.load()
+        self.cpu_scheduler = get_cpu_scheduler()
+        self.cpu_scheduler.register_protected_current_thread()
+        self.cpu_scheduler.configure(
+            compute_device=self.config.compute_device,
+            mode=self.config.cpu_smart_mode,
+        )
         detected = set_language(self.config.ui_language)
         if not self.config.ui_language:
             self.config.ui_language = detected
@@ -2010,18 +2017,61 @@ class KokoroMainWindow(QMainWindow):
 
         vg.addLayout(eng_dev_row, 0, 1, 1, 2)
 
-        # Row 1: Voice
+        # Row 0b (collapsible): Smart Game-Aware CPU Free-Core Scheduler (shown only on CPU mode)
+        self.cpu_smart_panel = QWidget()
+        cpu_row = QHBoxLayout(self.cpu_smart_panel)
+        cpu_row.setContentsMargins(0, 2, 0, 2)
+        cpu_row.setSpacing(10)
+
+        self.cpu_smart_lbl = QLabel(tr("lbl_cpu_smart"))
+        self.cpu_smart_lbl.setObjectName("fieldLabel")
+        self._tr_field_labels.append((self.cpu_smart_lbl, "lbl_cpu_smart"))
+        self.cpu_smart_lbl.setMinimumWidth(92)
+        cpu_row.addWidget(self.cpu_smart_lbl)
+
+        self.cpu_smart_combo = QComboBox()
+        self.cpu_smart_combo.setMinimumHeight(32)
+        self.cpu_smart_combo.setMinimumWidth(185)
+        self.cpu_smart_combo.setToolTip(tr("cpu_smart_tip"))
+        self.cpu_smart_combo.addItem(tr("cpu_mode_auto"), "auto")
+        self.cpu_smart_combo.addItem(tr("cpu_mode_eco"), "eco")
+        self.cpu_smart_combo.addItem(tr("cpu_mode_off"), "off")
+        c_idx = self.cpu_smart_combo.findData(self.config.cpu_smart_mode)
+        if c_idx >= 0:
+            self.cpu_smart_combo.setCurrentIndex(c_idx)
+        self.cpu_smart_combo.currentIndexChanged.connect(self._on_cpu_smart_mode_changed)
+        cpu_row.addWidget(self.cpu_smart_combo)
+
+        self.cpu_smart_status_label = QLabel("")
+        self.cpu_smart_status_label.setObjectName("hintLabel")
+        self.cpu_smart_status_label.setToolTip(tr("cpu_smart_tip"))
+        self.cpu_smart_status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        cpu_row.addWidget(self.cpu_smart_status_label, 1)
+
+        self.cpu_smart_panel.setVisible(self.config.compute_device == "cpu")
+        vg.addWidget(self.cpu_smart_panel, 1, 0, 1, 3)
+
+        self._cpu_ui_timer = QTimer(self)
+        self._cpu_ui_timer.setInterval(2000)
+        self._cpu_ui_timer.timeout.connect(self._refresh_cpu_smart_label)
+        if self.config.compute_device == "cpu":
+            self._cpu_ui_timer.start()
+            self._refresh_cpu_smart_label()
+
+        # Row 2: Voice
         lbl_voice = QLabel(tr("lbl_voice"))
         lbl_voice.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_voice, "lbl_voice"))
-        vg.addWidget(lbl_voice, 1, 0)
+        vg.addWidget(lbl_voice, 2, 0)
         self.voice_combo = QComboBox()
         self.voice_combo.setMinimumHeight(34)
         self.voice_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.voice_combo.setMinimumContentsLength(10)
         self.voice_combo.currentIndexChanged.connect(self._on_settings_changed)
         lbl_voice.setBuddy(self.voice_combo)
-        vg.addWidget(self.voice_combo, 1, 1)
+        vg.addWidget(self.voice_combo, 2, 1)
 
         self.btn_test_voice = QPushButton(tr("btn_test_voice"))
         self.btn_test_voice.setIcon(self._ui_icons["play"])
@@ -2030,64 +2080,64 @@ class KokoroMainWindow(QMainWindow):
         self.btn_test_voice.clicked.connect(
             lambda: self.enqueue_speech(tr("test_voice_phrase"), source="Test")
         )
-        vg.addWidget(self.btn_test_voice, 1, 2)
+        vg.addWidget(self.btn_test_voice, 2, 2)
 
-        # Row 2: Speed
+        # Row 3: Speed
         lbl_spd = QLabel(tr("lbl_speed"))
         lbl_spd.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_spd, "lbl_speed"))
-        vg.addWidget(lbl_spd, 2, 0)
+        vg.addWidget(lbl_spd, 3, 0)
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.speed_slider.setRange(60, 160)
         self.speed_slider.setValue(int(round(self.config.speed * 100)))
         self.speed_slider.valueChanged.connect(self._on_settings_changed)
         lbl_spd.setBuddy(self.speed_slider)
-        vg.addWidget(self.speed_slider, 2, 1)
+        vg.addWidget(self.speed_slider, 3, 1)
         self.speed_val_label = QLabel(f"{self.config.speed:.2f}x")
         self.speed_val_label.setObjectName("valueLabel")
         self.speed_val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.speed_val_label.setMinimumWidth(68)
-        vg.addWidget(self.speed_val_label, 2, 2)
+        vg.addWidget(self.speed_val_label, 3, 2)
 
-        # Row 3: Pitch
+        # Row 4: Pitch
         lbl_pit = QLabel(tr("lbl_pitch"))
         lbl_pit.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_pit, "lbl_pitch"))
-        vg.addWidget(lbl_pit, 3, 0)
+        vg.addWidget(lbl_pit, 4, 0)
         self.pitch_slider = QSlider(Qt.Orientation.Horizontal)
         self.pitch_slider.setRange(-12, 12)
         self.pitch_slider.setValue(int(round(self.config.pitch_semitones * 2)))
         self.pitch_slider.valueChanged.connect(self._on_settings_changed)
         lbl_pit.setBuddy(self.pitch_slider)
-        vg.addWidget(self.pitch_slider, 3, 1)
+        vg.addWidget(self.pitch_slider, 4, 1)
         self.pitch_val_label = QLabel(f"{self.config.pitch_semitones:+.1f} {tr('unit_st')}")
         self.pitch_val_label.setObjectName("valueLabel")
         self.pitch_val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.pitch_val_label.setMinimumWidth(68)
-        vg.addWidget(self.pitch_val_label, 3, 2)
+        vg.addWidget(self.pitch_val_label, 4, 2)
 
-        # Row 4: Timbre / Brightness
+        # Row 5: Timbre / Brightness
         lbl_br = QLabel(tr("lbl_timbre"))
         lbl_br.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_br, "lbl_timbre"))
-        vg.addWidget(lbl_br, 4, 0)
+        vg.addWidget(lbl_br, 5, 0)
         self.bright_slider = QSlider(Qt.Orientation.Horizontal)
         self.bright_slider.setRange(-5, 5)
         self.bright_slider.setValue(int(round(self.config.brightness)))
         self.bright_slider.valueChanged.connect(self._on_settings_changed)
         lbl_br.setBuddy(self.bright_slider)
-        vg.addWidget(self.bright_slider, 4, 1)
+        vg.addWidget(self.bright_slider, 5, 1)
         self.bright_val_label = QLabel(f"{self.config.brightness:+.0f}")
         self.bright_val_label.setObjectName("valueLabel")
         self.bright_val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.bright_val_label.setMinimumWidth(68)
-        vg.addWidget(self.bright_val_label, 4, 2)
+        vg.addWidget(self.bright_val_label, 5, 2)
 
-        # Row 5: Temperature
+        # Row 6: Temperature
         lbl_tmp = QLabel(tr("lbl_temp"))
         lbl_tmp.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_tmp, "lbl_temp"))
-        vg.addWidget(lbl_tmp, 5, 0)
+        vg.addWidget(lbl_tmp, 6, 0)
         self.temp_slider = QSlider(Qt.Orientation.Horizontal)
         self.temp_slider.setRange(10, 120)
         self.temp_slider.setValue(int(round(self.config.temperature * 100)))
@@ -2096,24 +2146,24 @@ class KokoroMainWindow(QMainWindow):
         )
         self.temp_slider.valueChanged.connect(self._on_settings_changed)
         lbl_tmp.setBuddy(self.temp_slider)
-        vg.addWidget(self.temp_slider, 5, 1)
+        vg.addWidget(self.temp_slider, 6, 1)
         self.temp_val_label = QLabel(f"{self.config.temperature:.2f}")
         self.temp_val_label.setObjectName("valueLabel")
         self.temp_val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.temp_val_label.setMinimumWidth(68)
-        vg.addWidget(self.temp_val_label, 5, 2)
+        vg.addWidget(self.temp_val_label, 6, 2)
 
-        # Row 6: Voice Pre-Amp Gain
+        # Row 7: Voice Pre-Amp Gain
         lbl_gn = QLabel(tr("lbl_gain"))
         lbl_gn.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_gn, "lbl_gain"))
-        vg.addWidget(lbl_gn, 6, 0)
+        vg.addWidget(lbl_gn, 7, 0)
         self.gain_db_slider = QSlider(Qt.Orientation.Horizontal)
         self.gain_db_slider.setRange(-12, 30)
         self.gain_db_slider.setValue(int(round(self.config.voice_gain_db)))
         self.gain_db_slider.valueChanged.connect(self._on_settings_changed)
         lbl_gn.setBuddy(self.gain_db_slider)
-        vg.addWidget(self.gain_db_slider, 6, 1)
+        vg.addWidget(self.gain_db_slider, 7, 1)
 
         gain_right = QHBoxLayout()
         gain_right.setContentsMargins(0, 0, 0, 0)
@@ -2127,7 +2177,7 @@ class KokoroMainWindow(QMainWindow):
         self.btn_reset_fx.setMinimumHeight(30)
         self.btn_reset_fx.clicked.connect(self._reset_voice_fx)
         gain_right.addWidget(self.btn_reset_fx)
-        vg.addLayout(gain_right, 6, 2)
+        vg.addLayout(gain_right, 7, 2)
 
         voice_outer.addLayout(vg)
         outer.addWidget(self.voice_card)
@@ -2948,6 +2998,16 @@ class KokoroMainWindow(QMainWindow):
                     txt = txt.replace("&", "&&")
                 lbl_widget.setText(txt)
             self._update_rules_summary()
+
+            if hasattr(self, "cpu_smart_combo"):
+                self.cpu_smart_combo.blockSignals(True)
+                self.cpu_smart_combo.setItemText(0, tr("cpu_mode_auto"))
+                self.cpu_smart_combo.setItemText(1, tr("cpu_mode_eco"))
+                self.cpu_smart_combo.setItemText(2, tr("cpu_mode_off"))
+                self.cpu_smart_combo.setToolTip(tr("cpu_smart_tip"))
+                self.cpu_smart_status_label.setToolTip(tr("cpu_smart_tip"))
+                self.cpu_smart_combo.blockSignals(False)
+                self._refresh_cpu_smart_label()
 
             # Translate engine ready status if engine is ready
             if hasattr(self, "engine_status_label") and self.engine.is_ready:
@@ -4721,6 +4781,15 @@ class KokoroMainWindow(QMainWindow):
 
         self.config.compute_device = dev
         self._save_timer.start()
+        self.cpu_scheduler.configure(compute_device=dev, mode=self.config.cpu_smart_mode)
+        if hasattr(self, "cpu_smart_panel"):
+            is_cpu = dev == "cpu"
+            self.cpu_smart_panel.setVisible(is_cpu)
+            if is_cpu:
+                self._cpu_ui_timer.start()
+                self._refresh_cpu_smart_label()
+            else:
+                self._cpu_ui_timer.stop()
         label = "GPU CUDA" if dev == "gpu" else "CPU"
         self.signals.engine_status.emit(tr("status_switching_dev", dev=label), False)
 
@@ -4739,6 +4808,25 @@ class KokoroMainWindow(QMainWindow):
                 self.signals.engine_status.emit(tr("status_dev_ready", dev=cur_lbl), True)
 
         threading.Thread(target=_apply, daemon=True).start()
+
+    @Slot()
+    def _on_cpu_smart_mode_changed(self) -> None:
+        mode = str(self.cpu_smart_combo.currentData() or "auto")
+        self.config.cpu_smart_mode = mode
+        self._save_timer.start()
+        self.cpu_scheduler.configure(compute_device=self.config.compute_device, mode=mode)
+        self.kokoro_engine.reset_cpu_sessions()
+        self.piper_engine.reset_cpu_sessions()
+        self._refresh_cpu_smart_label()
+
+    @Slot()
+    def _refresh_cpu_smart_label(self) -> None:
+        if not hasattr(self, "cpu_smart_status_label"):
+            return
+        if self.config.compute_device != "cpu":
+            return
+        lang = self.config.ui_language or "ru"
+        self.cpu_smart_status_label.setText(self.cpu_scheduler.format_status_summary(lang=lang))
 
     @Slot()
     def _refresh_models_ui(self) -> None:
@@ -5197,54 +5285,56 @@ class KokoroMainWindow(QMainWindow):
                 self._playback_queue.put((gen, text, source, chunk_q))
 
                 need_fx = abs(pitch) >= 0.05 or abs(brightness) >= 0.1
+                eng_provider = getattr(eng, "active_provider", "CPU")
 
-                if need_fx and eng is self.pocket_engine:
-                    parts = []
-                    sr_out = 24000
-                    for wav, sr in eng.synthesize_stream(
-                        text,
-                        voice=voice,
-                        speed=speed,
-                        ignore_urls=ignore_urls,
-                        expand_slang=expand_slang,
-                        temperature=temperature,
-                    ):
-                        if self._is_cancelled(gen):
-                            break
-                        if wav.size > 0:
-                            parts.append(wav)
-                            sr_out = sr
-                    if parts and not self._is_cancelled(gen):
-                        full = apply_voice_fx(
-                            np.concatenate(parts),
-                            sr_out,
-                            pitch_semitones=pitch,
-                            brightness=brightness,
-                        )
-                        chunk_q.put((full, sr_out))
-                else:
-                    for wav, sr in eng.synthesize_stream(
-                        text,
-                        voice=voice,
-                        speed=speed,
-                        ignore_urls=ignore_urls,
-                        expand_slang=expand_slang,
-                        temperature=temperature,
-                    ):
-                        if self._is_cancelled(gen):
-                            break
-                        if wav.size == 0:
-                            continue
-                        if need_fx:
-                            wav = apply_voice_fx(
-                                wav,
-                                sr,
+                with self.cpu_scheduler.inference_guard(provider=eng_provider):
+                    if need_fx and eng is self.pocket_engine:
+                        parts = []
+                        sr_out = 24000
+                        for wav, sr in eng.synthesize_stream(
+                            text,
+                            voice=voice,
+                            speed=speed,
+                            ignore_urls=ignore_urls,
+                            expand_slang=expand_slang,
+                            temperature=temperature,
+                        ):
+                            if self._is_cancelled(gen):
+                                break
+                            if wav.size > 0:
+                                parts.append(wav)
+                                sr_out = sr
+                        if parts and not self._is_cancelled(gen):
+                            full = apply_voice_fx(
+                                np.concatenate(parts),
+                                sr_out,
                                 pitch_semitones=pitch,
                                 brightness=brightness,
                             )
-                        if self._is_cancelled(gen):
-                            break
-                        chunk_q.put((wav, sr))
+                            chunk_q.put((full, sr_out))
+                    else:
+                        for wav, sr in eng.synthesize_stream(
+                            text,
+                            voice=voice,
+                            speed=speed,
+                            ignore_urls=ignore_urls,
+                            expand_slang=expand_slang,
+                            temperature=temperature,
+                        ):
+                            if self._is_cancelled(gen):
+                                break
+                            if wav.size == 0:
+                                continue
+                            if need_fx:
+                                wav = apply_voice_fx(
+                                    wav,
+                                    sr,
+                                    pitch_semitones=pitch,
+                                    brightness=brightness,
+                                )
+                            if self._is_cancelled(gen):
+                                break
+                            chunk_q.put((wav, sr))
             except Exception as exc:
                 print(f"[SynthWorker] Error on {text[:80]!r}: {exc}")
                 self.signals.log_entry.emit(f"[{tr('status_error_prefix')}] {exc}\n")
@@ -5256,6 +5346,7 @@ class KokoroMainWindow(QMainWindow):
 
     def _playback_worker(self) -> None:
         """Stage 2 (Consumer): plays synthesized messages in strict FIFO order without blocking synthesis."""
+        self.cpu_scheduler.register_protected_current_thread()
         while not self._shutdown:
             entry = self._playback_queue.get()
             if entry is None:
@@ -5386,12 +5477,14 @@ class KokoroMainWindow(QMainWindow):
         self._force_quit = True
         self._shutdown = True
         self._cuda_cancel_event.set()
-        for tname in ("_save_timer", "_qss_debounce_timer", "_isolate_timer", "_bg_ui_timer", "_eq_timer"):
+        for tname in ("_save_timer", "_qss_debounce_timer", "_isolate_timer", "_bg_ui_timer", "_eq_timer", "_cpu_ui_timer"):
             tmr = getattr(self, tname, None)
             if tmr is not None and tmr.isActive():
                 tmr.stop()
                 if tname == "_save_timer":
                     self.config.save()
+        if hasattr(self, "cpu_scheduler"):
+            self.cpu_scheduler.shutdown()
         if hasattr(self, "quick_overlay"):
             self.quick_overlay.hide()
             self.quick_overlay.close()

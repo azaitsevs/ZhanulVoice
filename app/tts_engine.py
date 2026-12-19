@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Tupl
 import numpy as np
 
 from app.config import MODELS_DIR
+from app.cpu_scheduler import get_cpu_scheduler
 
 if TYPE_CHECKING:
     import onnxruntime as ort
@@ -691,7 +692,7 @@ class KokoroRuEngine:
         if rel_model_file not in self._sessions:
             ort = _get_ort()
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
+            get_cpu_scheduler().configure_ort_session_options(opts)
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             model_path = self.models_dir / rel_model_file
 
@@ -782,7 +783,7 @@ class KokoroRuEngine:
         if key not in self._sessions:
             ort = _get_ort()
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
+            get_cpu_scheduler().configure_ort_session_options(opts)
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             self._sessions[key] = ort.InferenceSession(
                 str(self.models_dir / rel_model_file),
@@ -790,6 +791,12 @@ class KokoroRuEngine:
                 providers=["CPUExecutionProvider"],
             )
         return self._sessions[key]
+
+    def reset_cpu_sessions(self) -> None:
+        """Clear cached CPU ONNX sessions so new Smart CPU thread settings take effect immediately."""
+        with self._lock:
+            if self._preferred_device == "cpu" or self.active_provider == "CPU":
+                self._sessions.clear()
 
     def _synth_single_chunk(self, chunk: str, voice: str, speed_val: float) -> np.ndarray:
         voices = self.discover_voices()

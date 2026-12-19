@@ -10,6 +10,7 @@ import numpy as np
 import soundfile as sf
 
 from app.config import QWEN_06B_MODELS_ROOT, QWEN_MODELS_ROOT
+from app.cpu_scheduler import get_cpu_scheduler
 from app.pocket_engine import POCKET_CLONED_DIR
 from app.tts_engine import _split_chunks, preprocess_text
 from app.voice_fx import _phase_vocoder_stretch, normalize_voice_level
@@ -134,6 +135,11 @@ class Qwen3TtsEngine:
             from qwen_tts import Qwen3TTSModel
 
             use_cuda = self._preferred_device == "gpu" and torch.cuda.is_available()
+            if not use_cuda:
+                sched = get_cpu_scheduler()
+                if sched.is_active:
+                    alloc = sched.get_allocation(refresh=True)
+                    torch.set_num_threads(alloc.num_threads)
             device_map = "cuda:0" if use_cuda else "cpu"
             dtype = torch.bfloat16 if use_cuda else torch.float32
             mode_lbl = "GPU CUDA (bf16)" if use_cuda else "CPU (fp32)"

@@ -24,6 +24,9 @@
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0284c7?style=for-the-badge&labelColor=281748" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/Python-3.11%E2%80%933.13-7c3aed?style=for-the-badge&logo=python&logoColor=ffffff&labelColor=281748" alt="Python 3.11–3.13" />
   <img src="https://img.shields.io/badge/PySide6-Qt%206-9333ea?style=for-the-badge&logo=qt&logoColor=ffffff&labelColor=281748" alt="PySide6 Qt 6" />
+  <a href="https://github.com/azaitsevs/ZhanulVoice/actions/workflows/build-release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/azaitsevs/ZhanulVoice/build-release.yml?branch=main&style=for-the-badge&label=CI%20Build&labelColor=281748" alt="GitHub Actions Build Status" />
+  </a>
   <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-f59e0b?style=for-the-badge&labelColor=281748" alt="License All Rights Reserved" />
   <img src="https://img.shields.io/badge/UI-12%20Languages-10b981?style=for-the-badge&labelColor=281748" alt="UI 12 Languages" />
 </p>
@@ -52,7 +55,7 @@ ZhanulVoice combines local AI speech synthesis & voice cloning, a 9-slot soundbo
       <h4>Why It Stands Out</h4>
       <ul>
         <li>100% local & free for personal use (Source-Available) — no tokens, cloud APIs, or subscriptions.</li>
-        <li>Runs on CPU out of the box + automatic in-app NVIDIA CUDA setup (plus manual VPN/proxy/mirror helper).</li>
+        <li>Smart Game-Aware CPU scheduler (auto-picks free cores / Intel E-cores so TTS never fights your game for FPS) + automatic in-app NVIDIA CUDA setup.</li>
         <li>No-focus ` (grave) overlay via WS_EX_NOACTIVATE — never minimizes or pauses your game.</li>
         <li>WASAPI Process Loopback + Auto-Ducking + 1-click ZhanulMicro install preserving default headphones.</li>
       </ul>
@@ -216,16 +219,23 @@ WASAPI Process Loopback captures audio from a single chosen app (YouTube, Spotif
 - **Hotkeys:** ` (grave) / Ctrl+Shift+Space — no-focus overlay · 1–9 — soundboard slots · 0 / Alt+0 — global panic mute.
 
 <details>
-  <summary><strong>Run from Source (Developers)</strong></summary>
+  <summary><strong>Run or Build Installer from Source (Transparent & Verifiable)</strong></summary>
   <br />
 
+  <p>Want to verify every binary yourself? You can run ZhanulVoice directly from Python source, build <code>ZhanulVoice-Setup.exe</code> locally in one command, or inspect/trigger a clean cloud build with cryptographic provenance &amp; SHA-256 checksum on <a href="https://github.com/azaitsevs/ZhanulVoice/actions/workflows/build-release.yml"><strong>GitHub Actions</strong></a>.</p>
+
 ```bash
+# 1. Run directly from source
 git clone https://github.com/azaitsevs/ZhanulVoice.git
 cd ZhanulVoice
 pip install -r requirements.txt
+python -m app.main
+
+# 2. Or build your own standalone ZhanulVoice-Setup.exe locally
+build_release_exe.bat
 ```
 
-  <p>Stack: <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code></p>
+  <p>Stack: <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code> · <code>Win32 CPU Affinity</code></p>
 </details>
 
 <p align="center">
@@ -281,7 +291,7 @@ pip install -r requirements.txt
 <details>
   <summary><strong>Does it work without an NVIDIA GPU?</strong></summary>
   <br />
-  <p>Yes! It runs on CPU out of the box (Piper ONNX and Kokoro-RU are fast on regular CPUs). If you have an NVIDIA GPU, ZhanulVoice automatically downloads CUDA inside the app.</p>
+  <p>Yes! It runs on CPU out of the box with a built-in <strong>Smart CPU</strong> scheduler that continuously monitors per-core load, automatically moves TTS synthesis onto free cores (or Intel E-cores) away from Core 0 and your game, disables ONNX busy-spin, and keeps audio output high priority. If you have an NVIDIA GPU, ZhanulVoice automatically downloads CUDA inside the app.</p>
 </details>
 
 <details>

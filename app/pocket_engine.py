@@ -12,6 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from app.config import POCKET_MODELS_ROOT, QWEN_MODELS_ROOT, VOICE_MODELS_ROOT
+from app.cpu_scheduler import get_cpu_scheduler
 from app.i18n import tr
 from app.tts_engine import _split_chunks, preprocess_text
 from app.voice_fx import _phase_vocoder_stretch, normalize_voice_level
@@ -416,6 +417,11 @@ class PocketRuEngine:
                 if (self._preferred_device == "gpu" and torch.cuda.is_available())
                 else "cpu"
             )
+            if device == "cpu":
+                sched = get_cpu_scheduler()
+                if sched.is_active:
+                    alloc = sched.get_allocation(refresh=True)
+                    torch.set_num_threads(alloc.num_threads)
             self._model = TTSModel.load_model(
                 config=yaml_path, temp=0.5, eos_threshold=-1.0
             ).to(device)

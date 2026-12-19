@@ -24,6 +24,9 @@
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0284c7?style=for-the-badge&labelColor=281748" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/Python-3.11%E2%80%933.13-7c3aed?style=for-the-badge&logo=python&logoColor=ffffff&labelColor=281748" alt="Python 3.11–3.13" />
   <img src="https://img.shields.io/badge/PySide6-Qt%206-9333ea?style=for-the-badge&logo=qt&logoColor=ffffff&labelColor=281748" alt="PySide6 Qt 6" />
+  <a href="https://github.com/azaitsevs/ZhanulVoice/actions/workflows/build-release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/azaitsevs/ZhanulVoice/build-release.yml?branch=main&style=for-the-badge&label=CI%20Build&labelColor=281748" alt="Статус сборки GitHub Actions" />
+  </a>
   <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-f59e0b?style=for-the-badge&labelColor=281748" alt="License All Rights Reserved" />
   <img src="https://img.shields.io/badge/UI-12%20Languages-10b981?style=for-the-badge&labelColor=281748" alt="UI 12 Languages" />
 </p>
@@ -52,7 +55,7 @@ ZhanulVoice объединяет локальный синтез и клонир
       <h4>Почему это удобнее аналогов</h4>
       <ul>
         <li>100% локально и бесплатно для личного использования (Source-Available) — без токенов и облачных API.</li>
-        <li>CPU из коробки + автоустановка NVIDIA CUDA прямо внутри окна (плюс ручной гайд для VPN/прокси/зеркал).</li>
+        <li>Умный CPU-планировщик (автоматически находит свободные ядра / E-ядра, чтобы синтез не конфликтовал с игрой за FPS) + автоустановка NVIDIA CUDA прямо внутри окна.</li>
         <li>Оверлей на ` (ё) через WS_EX_NOACTIVATE — игра не сворачивается и не ставится на паузу.</li>
         <li>WASAPI Process Loopback + Auto-Ducking + установка ZhanulMicro в 1 клик с сохранением наушников по умолчанию.</li>
       </ul>
@@ -216,16 +219,23 @@ WASAPI Process Loopback захватывает звук только одног�
 - **Горячие клавиши:** ` (ё) / Ctrl+Shift+Space — оверлей без потери фокуса · 1–9 — слоты саундпада · 0 / Alt+0 — экстренный стоп всего звука.
 
 <details>
-  <summary><strong>Установка из исходников (для разработчиков)</strong></summary>
+  <summary><strong>Запуск и сборка установщика из исходников (прозрачность и проверка)</strong></summary>
   <br />
 
+  <p>Хотите убедиться в чистоте сборки сами? Можно запустить ZhanulVoice напрямую из исходников Python, собрать собственный <code>ZhanulVoice-Setup.exe</code> локально одной командой или проверить/запустить чистую облачную сборку с криптографической аттестацией (Build Provenance) и <code>SHA256SUMS.txt</code> в <a href="https://github.com/azaitsevs/ZhanulVoice/actions/workflows/build-release.yml"><strong>GitHub Actions</strong></a>.</p>
+
 ```bash
+# 1. Запуск напрямую из исходников
 git clone https://github.com/azaitsevs/ZhanulVoice.git
 cd ZhanulVoice
 pip install -r requirements.txt
+python -m app.main
+
+# 2. Или самостоятельная сборка ZhanulVoice-Setup.exe локально
+build_release_exe.bat
 ```
 
-  <p>Стек: <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code></p>
+  <p>Стек: <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code> · <code>Win32 CPU Affinity</code></p>
 </details>
 
 <p align="center">
@@ -281,7 +291,7 @@ pip install -r requirements.txt
 <details>
   <summary><strong>Работает ли без видеокарты NVIDIA?</strong></summary>
   <br />
-  <p>Да! Приложение запускается на CPU из коробки (Piper ONNX и Kokoro-RU работают быстро даже на обычном процессоре). Если в ПК есть NVIDIA, ZhanulVoice сама предложит докачать CUDA прямо внутри окна.</p>
+  <p>Да! Приложение работает на CPU из коробки со встроенным планировщиком <strong>Умный CPU</strong>: он в реальном времени следит за загрузкой ядер, автоматически переносит синтез речи на свободные ядра (или E-ядра Intel) в обход Ядра 0 и игры, отключает холостой spin-wait ONNX и сохраняет высокий приоритет звука. Если в ПК есть NVIDIA, ZhanulVoice сама предложит докачать CUDA прямо внутри окна.</p>
 </details>
 
 <details>

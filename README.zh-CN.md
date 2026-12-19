@@ -24,6 +24,9 @@
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0284c7?style=for-the-badge&labelColor=281748" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/Python-3.11%E2%80%933.13-7c3aed?style=for-the-badge&logo=python&logoColor=ffffff&labelColor=281748" alt="Python 3.11–3.13" />
   <img src="https://img.shields.io/badge/PySide6-Qt%206-9333ea?style=for-the-badge&logo=qt&logoColor=ffffff&labelColor=281748" alt="PySide6 Qt 6" />
+  <a href="https://github.com/azaitsevs/ZhanulVoice/actions/workflows/build-release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/azaitsevs/ZhanulVoice/build-release.yml?branch=main&style=for-the-badge&label=CI%20Build&labelColor=281748" alt="GitHub Actions 构建状态" />
+  </a>
   <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-f59e0b?style=for-the-badge&labelColor=281748" alt="License All Rights Reserved" />
   <img src="https://img.shields.io/badge/UI-12%20Languages-10b981?style=for-the-badge&labelColor=281748" alt="UI 12 Languages" />
 </p>
@@ -52,7 +55,7 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
       <h4>核心优势</h4>
       <ul>
         <li>100% 本地运行且个人免费使用（源码可见），无需云端 API 或订阅费用。</li>
-        <li>开箱即支持 CPU 运行，内置 NVIDIA CUDA 自动安装与代理/镜像手动安装向导。</li>
+        <li>智能游戏感知 CPU 调度（自动检测空闲核心 / Intel E 核，避免与游戏争夺帧率）+ 内置 NVIDIA CUDA 自动安装与代理/镜像手动安装向导。</li>
         <li>基于 WS_EX_NOACTIVATE 的 ` 键浮层 — 呼出时游戏不最小化、不暂停。</li>
         <li>WASAPI 进程回环 + 自动闪避 Auto-Ducking + 一键安装 ZhanulMicro 且保留原默认耳机。</li>
       </ul>
@@ -216,16 +219,23 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
 - **快捷键：** ` / Ctrl+Shift+Space — 无焦点游戏浮层 · 1–9 — 音效板槽位 · 0 / Alt+0 — 全局紧急静音。
 
 <details>
-  <summary><strong>从源码运行（开发者）</strong></summary>
+  <summary><strong>从源码运行与自主构建安装程序（公开可验证）</strong></summary>
   <br />
 
+  <p>想亲自验证安装包安全性？你可以直接从 Python 源码运行、在本地一键构建 <code>ZhanulVoice-Setup.exe</code>，或在 <a href="https://github.com/azaitsevs/ZhanulVoice/actions/workflows/build-release.yml"><strong>GitHub Actions</strong></a> 中查看并手动触发云端干净构建（附带 Build Provenance 证明与 <code>SHA256SUMS.txt</code> 校验文件）。</p>
+
 ```bash
+# 1. 直接从源码运行
 git clone https://github.com/azaitsevs/ZhanulVoice.git
 cd ZhanulVoice
 pip install -r requirements.txt
+python -m app.main
+
+# 2. 或在本地自主构建 ZhanulVoice-Setup.exe
+build_release_exe.bat
 ```
 
-  <p>技术栈： <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code></p>
+  <p>技术栈： <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code> · <code>Win32 CPU Affinity</code></p>
 </details>
 
 <p align="center">
@@ -281,7 +291,7 @@ pip install -r requirements.txt
 <details>
   <summary><strong>没有 NVIDIA 显卡也能运行吗？</strong></summary>
   <br />
-  <p>可以！程序开箱即支持纯 CPU 运行（Piper ONNX 与 Kokoro-RU 在普通处理器上也很流畅）。如果电脑装有 NVIDIA 显卡，ZhanulVoice 会直接在窗口内提示自动安装 CUDA 加速。</p>
+  <p>可以！程序开箱即支持纯 CPU 运行，并内置<strong>智能 CPU 调度器</strong>：实时监控各核心负载，自动将语音合成迁移至空闲核心（或 Intel 混合架构 E 核），避开核心 0 和游戏线程，同时保持音频输出高优先级。如果电脑装有 NVIDIA 显卡，ZhanulVoice 会直接在窗口内提示自动安装 CUDA 加速。</p>
 </details>
 
 <details>

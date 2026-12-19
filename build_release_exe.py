@@ -121,13 +121,21 @@ def _ensure_cpu_build_venv() -> Path:
 
 
 def main() -> int:
-    # Ensure fresh multi-size Windows .ico generated from icon/icon.png before packing
+    # Ensure fresh multi-size Windows .ico generated from icon/icon.png if PySide6 is available
+    # (on fresh PCs / GitHub Actions runners, app/zhanulvoice.ico is already committed in repo)
     sys.path.insert(0, str(ROOT))
-    from PySide6.QtGui import QGuiApplication
-    from app.icons import save_windows_ico
+    if not ICON.is_file() or os.environ.get("ZHANUL_REGEN_ICO", "1") == "1":
+        try:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PySide6.QtGui import QGuiApplication
+            from app.icons import save_windows_ico
 
-    _app = QGuiApplication.instance() or QGuiApplication([])
-    save_windows_ico(ICON)
+            _app = QGuiApplication.instance() or QGuiApplication([])
+            save_windows_ico(ICON)
+        except Exception as exc:
+            if not ICON.is_file():
+                raise RuntimeError(f"Missing icon {ICON} and failed to generate it: {exc}") from exc
+            print(f"Using existing committed icon: {ICON}", flush=True)
 
     build_py = _ensure_cpu_build_venv()
 
@@ -197,7 +205,12 @@ def main() -> int:
 
     if iscc_exe and iss_path.is_file() and dist_dir.is_dir():
         print(f"Building single-file Windows installer via Inno Setup ({iscc_exe}) ...", flush=True)
-        _run([str(iscc_exe), str(iss_path)])
+        iscc_cmd = [str(iscc_exe)]
+        ver_override = os.environ.get("ZHANUL_APP_VERSION", "").strip().lstrip("v")
+        if ver_override:
+            iscc_cmd.append(f"/DMyAppVersion={ver_override}")
+        iscc_cmd.append(str(iss_path))
+        _run(iscc_cmd)
         setup_exe = ROOT / "dist" / "ZhanulVoice-Setup.exe"
         if setup_exe.is_file():
             mb = setup_exe.stat().st_size / (1024 * 1024)
