@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import os
@@ -519,6 +520,15 @@ class KokoroRuEngine:
             self._sessions.clear()
             self.active_provider = "CPU" if dev == "cpu" else "GPU CUDA"
 
+    def unload(self) -> None:
+        """Free Kokoro ONNX sessions and phrase cache from RAM / VRAM."""
+        with self._lock:
+            self._sessions.clear()
+            self._cache.clear()
+            self._g2p = None
+            self._ready = False
+            gc.collect()
+
     @property
     def is_ready(self) -> bool:
         return self._ready
@@ -593,9 +603,35 @@ class KokoroRuEngine:
             sys.modules["kokoro_ru_g2p"] = mod
             spec.loader.exec_module(mod)
 
-            self._g2p = mod.RuG2P(
-                espeak_data=self.models_dir / "espeak-data",
-                vocab_path=self.models_dir / "kokoro-config.json",
+            import ruaccent as ruaccent_pkg
+            from app.ruaccent_shared import get_shared_ruaccent, process_russian_stress
+
+            shared_acc = get_shared_ruaccent()
+
+            class _NoopRUAccent:
+                def load(self, *args, **kwargs):
+                    return None
+
+            # Reuse the process-wide shared RUAccent singleton without modifying ru_g2p.py
+            orig_ruaccent_cls = ruaccent_pkg.RUAccent
+            orig_patch_fn = getattr(mod, "_patch_token_type_ids", None)
+            ruaccent_pkg.RUAccent = _NoopRUAccent
+            if orig_patch_fn is not None:
+                mod._patch_token_type_ids = lambda _acc: None
+            try:
+                self._g2p = mod.RuG2P(
+                    espeak_data=self.models_dir / "espeak-data",
+                    vocab_path=self.models_dir / "kokoro-config.json",
+                )
+            finally:
+                ruaccent_pkg.RUAccent = orig_ruaccent_cls
+                if orig_patch_fn is not None:
+                    mod._patch_token_type_ids = orig_patch_fn
+
+            self._g2p._accent = shared_acc
+            _plus_to_acute = mod._plus_to_acute
+            self._g2p.accentuate = lambda text: _plus_to_acute(
+                process_russian_stress(text, skip_regex="")
             )
             # Compat shim: misaki 0.7.x EspeakG2P returns str, while ru_g2p expects (ps, tokens)
             _orig_espeak = self._g2p._espeak
@@ -690,6 +726,10 @@ class KokoroRuEngine:
 
     def _get_session(self, rel_model_file: str) -> "ort.InferenceSession":
         if rel_model_file not in self._sessions:
+            # Keep only ONE active primary ONNX session in RAM at a time to avoid holding 620+ MB.
+            if self._sessions:
+                self._sessions.clear()
+                gc.collect()
             ort = _get_ort()
             opts = ort.SessionOptions()
             get_cpu_scheduler().configure_ort_session_options(opts)

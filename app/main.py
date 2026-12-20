@@ -12,6 +12,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+# Set polite non-spinning OpenMP & beartype-free PocketTTS BEFORE torch/onnxruntime load.
+# Prevents 200ms Intel OpenMP busy-spin stalls when gaming alongside CPU TTS.
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+os.environ.setdefault("GOMP_SPINCOUNT", "0")
+os.environ.setdefault("POCKET_TTS_NO_BEARTYPE", "1")
+
 _ORIG_IMPORT = builtins.__import__
 
 import numpy as np
@@ -1251,7 +1258,7 @@ class KokoroMainWindow(QMainWindow):
 
         QTimer.singleShot(800, _run_isolate_once)
         self._isolate_timer = QTimer(self)
-        self._isolate_timer.setInterval(4000)
+        self._isolate_timer.setInterval(12000)
         self._isolate_timer.timeout.connect(_run_isolate_once)
         self._isolate_timer.start()
 
@@ -3801,6 +3808,7 @@ class KokoroMainWindow(QMainWindow):
     def _on_eq_tick(self) -> None:
         win_vis = self.isVisible() and not self.isMinimized()
         ov_vis = self.quick_overlay.isVisible()
+        self.router.set_meter_enabled(win_vis or ov_vis)
         if not win_vis and not ov_vis:
             return
         bands, peak_db, active = self.router.get_meter_snapshot()
@@ -4755,13 +4763,17 @@ class KokoroMainWindow(QMainWindow):
     def _commit_engine_switch(self, prev_id: str, new_id: str) -> None:
         self.config.engine_id = new_id
         self.engine = self._active_engine()
-        # Automatically free GPU VRAM when leaving heavy PyTorch models
+        # Automatically free GPU VRAM & System RAM when leaving previous TTS engine
         if prev_id == "qwen3_tts" and new_id != "qwen3_tts" and self.qwen_engine.is_ready:
             threading.Thread(target=self.qwen_engine.unload, daemon=True).start()
         if prev_id == "qwen3_tts_06b" and new_id != "qwen3_tts_06b" and self.qwen_06b_engine.is_ready:
             threading.Thread(target=self.qwen_06b_engine.unload, daemon=True).start()
-        if prev_id == "pocket_tts" and new_id in ("qwen3_tts", "qwen3_tts_06b") and self.pocket_engine.is_ready:
+        if prev_id == "pocket_tts" and new_id != "pocket_tts" and self.pocket_engine.is_ready:
             threading.Thread(target=self.pocket_engine.unload, daemon=True).start()
+        if prev_id == "kokoro_ru" and new_id != "kokoro_ru" and self.kokoro_engine.is_ready:
+            threading.Thread(target=self.kokoro_engine.unload, daemon=True).start()
+        if prev_id == "piper_onnx" and new_id != "piper_onnx":
+            threading.Thread(target=self.piper_engine.unload, daemon=True).start()
         self._refresh_models_ui()
         self.config.save()
 
@@ -5057,7 +5069,8 @@ class KokoroMainWindow(QMainWindow):
                     self.signals.model_missing_prompt.emit("pocket_tts")
                     return
                 self.pocket_engine.load(
-                    progress_cb=lambda msg: self.signals.engine_status.emit(msg, False)
+                    progress_cb=lambda msg: self.signals.engine_status.emit(msg, False),
+                    initial_voice=self.config.voice,
                 )
                 self.signals.engine_status.emit(
                     tr("engine_ready", name="xVibePocketTTS", dev=self.pocket_engine.active_provider),
@@ -5236,7 +5249,8 @@ class KokoroMainWindow(QMainWindow):
                         if not self._is_playing:
                             self.signals.speech_state.emit(True, tr("status_loading_named", name="xVibePocketTTS"))
                         self.pocket_engine.load(
-                            progress_cb=lambda msg: self.signals.engine_status.emit(msg, False)
+                            progress_cb=lambda msg: self.signals.engine_status.emit(msg, False),
+                            initial_voice=voice,
                         )
                         self.signals.engine_status.emit(
                             tr("engine_ready", name="xVibePocketTTS", dev=self.pocket_engine.active_provider),

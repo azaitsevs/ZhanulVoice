@@ -190,7 +190,7 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
 
 | 模型 | 速度 | 硬件 | 体积 | 特点 | 来源 |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **xVibePocketTTS** ⭐ *(RECOMMENDED)* | Medium | `CPU / GPU` | ~480 MB | 自然人声 + 5–20 秒音频快速声音克隆 + 3 种内置工作室音色 | `genvoice/xVibePocketTTS` |
+| **xVibePocketTTS** ⭐ *(RECOMMENDED)* | Fast | `CPU / GPU` | ~480 MB | 自然人声 + CUDA Graph（~20 ms 首音）+ 游戏双核隔离模式 + 5–20 秒快速声音克隆 | `genvoice/xVibePocketTTS` |
 | **Kokoro-RU 82M** | Fast | `CPU / GPU` | ~650 MB | 高速俄语语音合成（内置多音色及 50/50 混合）+ RUAccent 精准重音 | `zaakirio/kokoro-ru` |
 | **Piper ONNX** | Fast | `CPU` | ~130 MB | 超轻量级极速合成，任意低配 CPU 流畅运行（支持自定义 .onnx 模型） | `rhasspy/piper-voices` |
 | **Qwen3-TTS 0.6B** | Medium | `CPU / GPU` | ~1.8 GB | 新一代轻量级多语言声音克隆大模型 | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` |

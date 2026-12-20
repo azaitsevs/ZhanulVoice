@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import threading
 from pathlib import Path
@@ -54,6 +55,13 @@ class PiperOnnxEngine:
         with self._lock:
             if self._preferred_device == "cpu" or self.active_provider == "CPU":
                 self._sessions.clear()
+
+    def unload(self) -> None:
+        """Free cached Piper ONNX sessions and model configs from RAM / VRAM."""
+        with self._lock:
+            self._sessions.clear()
+            self._configs.clear()
+            gc.collect()
 
     @property
     def is_ready(self) -> bool:

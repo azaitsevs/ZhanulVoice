@@ -141,6 +141,8 @@ class Qwen3TtsEngine:
                     alloc = sched.get_allocation(refresh=True)
                     torch.set_num_threads(alloc.num_threads)
             device_map = "cuda:0" if use_cuda else "cpu"
+            # On AVX2 CPUs without native BF16 (mkldnn_bf16=False), bf16 was measured
+            # 29.5x slower on prompt and >6x slower on generation vs fp32; keep fp32 on CPU.
             dtype = torch.bfloat16 if use_cuda else torch.float32
             mode_lbl = "GPU CUDA (bf16)" if use_cuda else "CPU (fp32)"
 
@@ -235,6 +237,8 @@ class Qwen3TtsEngine:
         top_p = 0.85 if temp_val <= 0.60 else 0.95
         segments = _split_chunks(clean, max_chars=240)
 
+        import torch
+
         with self._lock:
             prompt = self._get_clone_prompt(voice)
             for seg in segments:
@@ -245,17 +249,18 @@ class Qwen3TtsEngine:
                     seg = "    " + seg
                 lang = "Russian" if _CYRILLIC_RE.search(seg) else "Auto"
                 max_toks = max(90, min(700, int(len(seg) * 3.2) + 50))
-                wavs, sr = self._model.generate_voice_clone(
-                    text=seg,
-                    language=lang,
-                    voice_clone_prompt=prompt,
-                    do_sample=do_sample,
-                    temperature=max(0.08, temp_val),
-                    subtalker_temperature=max(0.15, temp_val),
-                    top_p=top_p,
-                    repetition_penalty=1.10,
-                    max_new_tokens=max_toks,
-                )
+                with torch.inference_mode():
+                    wavs, sr = self._model.generate_voice_clone(
+                        text=seg,
+                        language=lang,
+                        voice_clone_prompt=prompt,
+                        do_sample=do_sample,
+                        temperature=max(0.08, temp_val),
+                        subtalker_temperature=max(0.15, temp_val),
+                        top_p=top_p,
+                        repetition_penalty=1.10,
+                        max_new_tokens=max_toks,
+                    )
                 if not wavs:
                     continue
                 arr = np.asarray(wavs[0], dtype=np.float32).squeeze()

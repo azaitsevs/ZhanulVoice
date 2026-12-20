@@ -472,9 +472,9 @@ class SmartCpuScheduler:
         mode = self._mode
         game_name = self._active_game
 
-        # Off mode -> full CPU access, standard thread count
+        # Off mode -> full CPU access, capped at 4T to avoid OpenMP 6T thrashing cliff on dual-thread PocketTTS
         if mode == "off":
-            default_threads = min(max(2, topo.physical_count), 6)
+            default_threads = min(max(2, topo.physical_count), 4)
             return CpuAllocation(
                 mode="off",
                 logical_cores=list(range(topo.logical_count)),
@@ -538,7 +538,8 @@ class SmartCpuScheduler:
                 target_threads = 2 if busy_system else 3
             else:
                 polite_cap = max(2, min(4, phys_n // 2))
-                idle_cap = max(3, min(6, phys_n - 1))
+                # Cap at 4T: PocketTTS runs 2 concurrent PyTorch threads (flow_lm + mimi), so >4T causes OpenMP contention
+                idle_cap = min(4, max(3, phys_n - 1))
                 if busy_system:
                     # Take up to polite_cap free cores (always at least 2 so audio stays real-time)
                     target_threads = max(2, min(polite_cap, max(2, free_phys_count)))
@@ -618,6 +619,8 @@ class SmartCpuScheduler:
             ort_threads = max(1, min(alloc.num_threads, game_safe_cap))
             opts.intra_op_num_threads = ort_threads
             opts.inter_op_num_threads = 1
+            opts.enable_cpu_mem_arena = False
+            opts.enable_mem_pattern = True
             # CRITICAL FOR GAMING: disable ONNX Runtime 100% busy-spin waiting between ops!
             for key, val in (
                 ("session.intra_op.allow_spinning", "0"),
@@ -643,6 +646,29 @@ class SmartCpuScheduler:
             self._last_torch_threads = int(num_threads)
         except Exception:
             pass
+
+    def set_torch_threads_override(self, num_threads: int) -> None:
+        """Synchronize PyTorch intra-op threads and scheduler cache when a runner switches mode."""
+        self._apply_torch_threads(max(1, int(num_threads)))
+
+    def pin_current_thread(
+        self,
+        affinity_mask: int,
+        priority: int = _THREAD_PRIORITY_BELOW_NORMAL,
+    ) -> bool:
+        """Pin the calling compute worker thread to an explicit CPU mask and priority."""
+        if os.name != "nt" or not affinity_mask or affinity_mask <= 0:
+            return False
+        try:
+            tid = threading.get_native_id()
+            return _set_thread_affinity_and_priority(
+                tid,
+                int(affinity_mask),
+                int(priority),
+                skip_high_priority=False,
+            )
+        except Exception:
+            return False
 
     def _apply_compute_affinity(self, alloc: CpuAllocation) -> None:
         """Pin current synthesis worker + native compute pool threads to selected free cores."""
@@ -689,11 +715,11 @@ class SmartCpuScheduler:
                 _THREAD_PRIORITY_NORMAL,
                 skip_high_priority=True,
             )
-        # Restore PyTorch thread count gently
+        # Restore PyTorch thread count gently (capped at 4T to avoid 6T OpenMP contention)
         torch_mod = sys.modules.get("torch")
         if torch_mod is not None and self._last_torch_threads:
             try:
-                default_t = min(max(2, self.topology.physical_count), 6)
+                default_t = min(max(2, self.topology.physical_count), 4)
                 torch_mod.set_num_threads(default_t)
                 self._last_torch_threads = default_t
             except Exception:

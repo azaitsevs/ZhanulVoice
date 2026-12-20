@@ -190,7 +190,7 @@ WASAPI Process Loopback захватывает звук только одног�
 
 | Модель | Скорость | Железо | Размер | Особенности | Источник |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **xVibePocketTTS** ⭐ *(RECOMMENDED)* | Medium | `CPU / GPU` | ~480 МБ | Живой русский голос + быстрое клонирование по 5–20 с речи + 3 студийных голоса | `genvoice/xVibePocketTTS` |
+| **xVibePocketTTS** ⭐ *(RECOMMENDED)* | Fast | `CPU / GPU` | ~480 МБ | Живой русский голос + CUDA Graph (~20 мс старт) + 2-Core Split для игр + клонирование по 5–20 с речи | `genvoice/xVibePocketTTS` |
 | **Kokoro-RU 82M** | Fast | `CPU / GPU` | ~650 МБ | Быстрый синтез речи (Дима, Света, Маша + микс 50/50) + точные ударения RUAccent | `zaakirio/kokoro-ru` |
 | **Piper ONNX** | Fast | `CPU` | ~130 МБ | Сверхлёгкий мгновенный синтез на любом слабом CPU (Irina / Dmitri + любые .onnx) | `rhasspy/piper-voices` |
 | **Qwen3-TTS 0.6B** | Medium | `CPU / GPU` | ~1.8 ГБ | Компактная нейросеть клонирования голоса нового поколения | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` |

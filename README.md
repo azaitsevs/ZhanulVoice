@@ -190,7 +190,7 @@ WASAPI Process Loopback captures audio from a single chosen app (YouTube, Spotif
 
 | Model | Speed | Hardware | Size | Highlights | Source |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **xVibePocketTTS** ⭐ *(RECOMMENDED)* | Medium | `CPU / GPU` | ~480 MB | Natural Russian speech + fast 5–20s voice cloning + 3 studio presets | `genvoice/xVibePocketTTS` |
+| **xVibePocketTTS** ⭐ *(RECOMMENDED)* | Fast | `CPU / GPU` | ~480 MB | Natural Russian speech + CUDA Graph (~20 ms TTFA) + 2-Core Split gaming mode + 5–20s voice cloning | `genvoice/xVibePocketTTS` |
 | **Kokoro-RU 82M** | Fast | `CPU / GPU` | ~650 MB | Fast Russian TTS (Dima, Sveta, Masha + 50/50 mix) + accurate RUAccent stress | `zaakirio/kokoro-ru` |
 | **Piper ONNX** | Fast | `CPU` | ~130 MB | Ultra-lightweight instant TTS on any CPU (Irina / Dmitri + custom .onnx) | `rhasspy/piper-voices` |
 | **Qwen3-TTS 0.6B** | Medium | `CPU / GPU` | ~1.8 GB | Compact next-generation voice cloning model | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` |

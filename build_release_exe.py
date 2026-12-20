@@ -80,6 +80,8 @@ HIDDEN_IMPORTS = [
     "einops",
     "pocket_tts",
     "qwen_tts",
+    "app.pocket_fast",
+    "app.ruaccent_shared",
 ]
 
 

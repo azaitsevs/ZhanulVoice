@@ -14,6 +14,11 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
+try:
+    import soxr as _soxr
+except ImportError:
+    _soxr = None
+
 MIXER_SR = 48000
 BLOCK_SIZE = 960  # Exact 20ms frame at 48 kHz (matches Discord/Opus/WASAPI native pacing)
 
@@ -252,6 +257,8 @@ def _resample_mono(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     buf = np.asarray(audio, dtype=np.float32)
     if buf.size == 0 or src_sr == dst_sr:
         return buf
+    if _soxr is not None:
+        return _soxr.resample(buf, int(src_sr), int(dst_sr), quality="HQ").astype(np.float32)
     from scipy.signal import resample_poly
 
     g = math.gcd(int(src_sr), int(dst_sr))
@@ -357,6 +364,7 @@ class AudioRouter:
 
         # Live mic-output preview (listen to exact KokoroMicro mix in headphones) & FFT spectrum meter
         self._mic_preview: bool = False
+        self._meter_enabled: bool = True
         self._meter_bands: Tuple[float, ...] = (0.0,) * 20
         self._meter_peak_db: float = -60.0
         self._meter_active: bool = False
@@ -608,6 +616,16 @@ class AudioRouter:
                 self._mic_preview = new_val
                 if new_val and not self._monitor_enabled:
                     self._device_rev += 1
+
+    def set_meter_enabled(self, enabled: bool) -> None:
+        """Enable or disable 50 Hz FFT spectrum computation (skip when UI/overlay are hidden)."""
+        with self._lock:
+            val = bool(enabled)
+            self._meter_enabled = val
+            if not val:
+                self._meter_bands = (0.0,) * 20
+                self._meter_peak_db = -60.0
+                self._meter_active = False
 
     def get_meter_snapshot(self) -> Tuple[Tuple[float, ...], float, bool]:
         """Return (20 normalized FFT bands 0..1, peak_dbfs, has_signal) for the live UI equalizer."""
@@ -879,6 +897,12 @@ class AudioRouter:
             pass
         # Outer reconnect loop supports 24/7 keep-alive on KokoroMicro Input and seamless device changes
         rng = np.random.default_rng()
+        dither_len = MIXER_SR  # 48000 samples (1s circular -100 dBFS dither buffer)
+        dither_buf = rng.uniform(-1e-5, 1e-5, size=dither_len).astype(np.float32)
+        dither_buf.setflags(write=False)
+        dither_pos = 0
+        zero_block = np.zeros(BLOCK_SIZE, dtype=np.float32)
+        zero_block.setflags(write=False)
         hann = np.hanning(BLOCK_SIZE).astype(np.float32)
         # Precompute 20 logarithmic frequency band bin ranges (60 Hz .. 14 kHz) for rfft(960 @ 48 kHz)
         freqs = np.fft.rfftfreq(BLOCK_SIZE, d=1.0 / float(MIXER_SR))
@@ -1037,6 +1061,7 @@ class AudioRouter:
                             lb_vol = self._lb_volume
                             lb_duck = self._lb_ducking
                             mic_preview = self._mic_preview
+                            meter_enabled = self._meter_enabled
                             keepalive_on = self._keepalive
                             if self._device_rev != cur_rev:
                                 should_reconnect = True
@@ -1092,35 +1117,43 @@ class AudioRouter:
 
                         if active_mic:
                             mic_mix = _soft_limit(v_blk * mic_vol + bg_scaled + sfx_scaled + lb_scaled)
-                            peak_val = float(np.max(np.abs(mic_mix)))
-                            if peak_val > 1e-4:
-                                spec = np.abs(np.fft.rfft(mic_mix * hann)) * (2.0 / float(BLOCK_SIZE))
-                                bands_out = []
-                                for bi, (i0, i1) in enumerate(band_slices):
-                                    # Band energy (RSS across bins) + gentle high-frequency tilt for lively music/voice response
-                                    b_energy = float(np.sqrt(np.sum(spec[i0:i1] ** 2)))
-                                    tilt = 1.0 + 0.08 * bi
-                                    db_b = 20.0 * math.log10(b_energy * tilt + 1e-6)
-                                    norm_b = max(0.0, min(1.0, (db_b + 58.0) / 46.0))
-                                    bands_out.append(norm_b)
-                                peak_db = max(-60.0, 20.0 * math.log10(peak_val + 1e-6))
-                                with self._lock:
-                                    self._meter_bands = tuple(bands_out)
-                                    self._meter_peak_db = peak_db
-                                    self._meter_active = True
+                            if meter_enabled:
+                                peak_val = float(np.max(np.abs(mic_mix)))
+                                if peak_val > 1e-4:
+                                    spec = np.abs(np.fft.rfft(mic_mix * hann)) * (2.0 / float(BLOCK_SIZE))
+                                    bands_out = []
+                                    for bi, (i0, i1) in enumerate(band_slices):
+                                        # Band energy (RSS across bins) + gentle high-frequency tilt for lively music/voice response
+                                        b_energy = float(np.sqrt(np.sum(spec[i0:i1] ** 2)))
+                                        tilt = 1.0 + 0.08 * bi
+                                        db_b = 20.0 * math.log10(b_energy * tilt + 1e-6)
+                                        norm_b = max(0.0, min(1.0, (db_b + 58.0) / 46.0))
+                                        bands_out.append(norm_b)
+                                    peak_db = max(-60.0, 20.0 * math.log10(peak_val + 1e-6))
+                                    with self._lock:
+                                        self._meter_bands = tuple(bands_out)
+                                        self._meter_peak_db = peak_db
+                                        self._meter_active = True
+                                elif self._meter_active:
+                                    with self._lock:
+                                        self._meter_bands = (0.0,) * 20
+                                        self._meter_peak_db = -60.0
+                                        self._meter_active = False
+                        else:
+                            # Ultra-quiet -100 dBFS dither keeps VB-Cable clock alive for Discord (fixes Error 3002)
+                            # without ever triggering any noise gate or being audible!
+                            dither_end = dither_pos + BLOCK_SIZE
+                            if dither_end <= dither_len:
+                                mic_mix = dither_buf[dither_pos:dither_end]
+                                dither_pos = 0 if dither_end == dither_len else dither_end
                             else:
+                                mic_mix = np.roll(dither_buf, -dither_pos)[:BLOCK_SIZE]
+                                dither_pos = dither_end % dither_len
+                            if meter_enabled and self._meter_active:
                                 with self._lock:
                                     self._meter_bands = (0.0,) * 20
                                     self._meter_peak_db = -60.0
                                     self._meter_active = False
-                        else:
-                            # Ultra-quiet -100 dBFS dither keeps VB-Cable clock alive for Discord (fixes Error 3002)
-                            # without ever triggering any noise gate or being audible!
-                            mic_mix = rng.uniform(-1e-5, 1e-5, size=BLOCK_SIZE).astype(np.float32)
-                            with self._lock:
-                                self._meter_bands = (0.0,) * 20
-                                self._meter_peak_db = -60.0
-                                self._meter_active = False
 
                         if mic_preview and active_mic:
                             # Audition mode: play the exact KokoroMicro output mix in headphones!
@@ -1133,7 +1166,7 @@ class AudioRouter:
                                 + (bg_scaled + sfx_scaled) * min(mon_vol, 1.5)
                             )
                         else:
-                            mon_mix = np.zeros(BLOCK_SIZE, dtype=np.float32)
+                            mon_mix = zero_block
 
                         if mon_idx is not None and (mon_on or mic_preview) and (want_mon_audio or mon_queue is not None):
                             if mon_queue is None and want_mon_audio:

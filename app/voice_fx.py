@@ -4,6 +4,11 @@ import math
 
 import numpy as np
 
+try:
+    import soxr as _soxr
+except ImportError:
+    _soxr = None
+
 
 def _high_shelf_sos(sample_rate: int, freq_hz: float, gain_db: float, q: float = 0.707) -> np.ndarray:
     """Compute a standard Audio EQ Cookbook 2nd-order high-shelf biquad filter (SOS)."""
@@ -87,6 +92,11 @@ def shift_pitch(audio: np.ndarray, sample_rate: int, semitones: float) -> np.nda
 
     # Step 1: time-stretch by 1/factor, then resample by 1/factor to keep original duration
     stretched = _phase_vocoder_stretch(audio, rate=1.0 / factor)
+    dst_sr = max(4000, int(round(sample_rate / factor)))
+    if _soxr is not None:
+        if dst_sr == int(sample_rate):
+            return stretched.astype(np.float32)
+        return _soxr.resample(stretched, int(sample_rate), dst_sr, quality="HQ").astype(np.float32)
     up = 100
     down = max(25, int(round(100 * factor)))
     from scipy.signal import resample_poly

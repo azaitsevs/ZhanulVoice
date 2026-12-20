@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import gc
+import os
 import re
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -11,9 +13,14 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 
-from app.config import POCKET_MODELS_ROOT, QWEN_MODELS_ROOT, VOICE_MODELS_ROOT
+from app.config import POCKET_MODELS_ROOT, QWEN_MODELS_ROOT
 from app.cpu_scheduler import get_cpu_scheduler
 from app.i18n import tr
+from app.ruaccent_shared import (
+    get_shared_ruaccent,
+    is_shared_ruaccent_loaded,
+    process_russian_stress,
+)
 from app.tts_engine import _split_chunks, preprocess_text
 from app.voice_fx import _phase_vocoder_stretch, normalize_voice_level
 
@@ -133,11 +140,15 @@ class PocketRuEngine:
         self.cloned_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._model = None
-        self._accent = None
         self._accent_lock = threading.Lock()
         self._accent_loading = False
         self._voice_states: "OrderedDict[str, dict]" = OrderedDict()
+        self._voice_hm_states: "OrderedDict[str, list]" = OrderedDict()
         self._voice_states_max: int = 8
+        self._phrase_cache: "OrderedDict[Tuple[str, str, int, int], np.ndarray]" = OrderedDict()
+        self._phrase_cache_max: int = 64
+        self._voices_cache: Tuple[float, Dict[str, Dict[str, str]]] = (0.0, {})
+        self._fast_runner = None
         self._ready = False
         self._preferred_device: str = "gpu"
         self.active_provider: str = "CPU"
@@ -145,11 +156,23 @@ class PocketRuEngine:
     def clear_voice_cache(self) -> None:
         with self._lock:
             self._voice_states.clear()
+            self._voice_hm_states.clear()
+            self._phrase_cache.clear()
+            self._voices_cache = (0.0, {})
 
     def unload(self) -> None:
         """Free PocketTTS PyTorch model & voice state tensors from GPU VRAM / RAM."""
         with self._lock:
             self._voice_states.clear()
+            self._voice_hm_states.clear()
+            self._phrase_cache.clear()
+            self._voices_cache = (0.0, {})
+            if self._fast_runner is not None:
+                try:
+                    self._fast_runner.release()
+                except Exception:
+                    pass
+                self._fast_runner = None
             self._model = None
             self._ready = False
             gc.collect()
@@ -199,14 +222,41 @@ class PocketRuEngine:
                 parent = f.parent
                 f.unlink(missing_ok=True)
                 removed += 1
-                # Also clean companion transcript and hidden resampled prompt caches
+                # Also clean companion transcript and hidden resampled/state caches
                 f.with_suffix(".txt").unlink(missing_ok=True)
                 (parent / f".{stem}_24k.wav").unlink(missing_ok=True)
                 (POCKET_CLONED_DIR / f".{stem}_24k.wav").unlink(missing_ok=True)
                 (POCKET_VOICES_DIR / f".{stem}_24k.wav").unlink(missing_ok=True)
+                for d in (parent, POCKET_CLONED_DIR, POCKET_VOICES_DIR):
+                    if d.exists():
+                        for sc in d.glob(f".{stem}_*.state.safetensors"):
+                            sc.unlink(missing_ok=True)
             except Exception:
                 pass
         return removed
+
+    def _build_fast_runner(self, target_device: str) -> None:
+        if self._fast_runner is not None:
+            try:
+                self._fast_runner.release()
+            except Exception:
+                pass
+            self._fast_runner = None
+        if self._model is None:
+            return
+        try:
+            from app.pocket_fast import PocketFastRunner
+
+            runner = PocketFastRunner(self._model, target_device)
+            if runner.supported:
+                if target_device == "cuda":
+                    runner.warmup_cuda()
+                self._fast_runner = runner
+            else:
+                runner.release()
+        except Exception as exc:
+            print(f"[PocketRuEngine] PocketFastRunner init failed, using stock stream: {exc}")
+            self._fast_runner = None
 
     def set_device(self, device: str) -> None:
         dev = "cpu" if str(device).lower() == "cpu" else "gpu"
@@ -218,9 +268,24 @@ class PocketRuEngine:
                 import torch
 
                 target = "cuda" if (dev == "gpu" and torch.cuda.is_available()) else "cpu"
-                self._model = self._model.to(target)
+                if self._fast_runner is not None:
+                    try:
+                        self._fast_runner.release()
+                    except Exception:
+                        pass
+                    self._fast_runner = None
                 self._voice_states.clear()
+                self._voice_hm_states.clear()
+                self._phrase_cache.clear()
+                if target == "cpu":
+                    sched = get_cpu_scheduler()
+                    alloc = sched.get_allocation(refresh=sched.is_active)
+                    # Override pocket_tts import-time torch.set_num_threads(1) & match 3T sweet spot
+                    sched.set_torch_threads_override(min(3, max(2, alloc.num_threads)))
+                self._model = self._model.to(target)
+                self._build_fast_runner(target)
                 if target == "cpu" and torch.cuda.is_available():
+                    gc.collect()
                     torch.cuda.empty_cache()
                 self.active_provider = "GPU CUDA" if target == "cuda" else "CPU"
             else:
@@ -273,81 +338,14 @@ class PocketRuEngine:
         return voices
 
     def _ensure_ruaccent(self):
-        if self._accent is None:
-            import os
-            import ruaccent as ruaccent_pkg
-            from ruaccent import RUAccent
-
-            # Prefer pre-installed dev venv ruaccent dir if it already has nn/;
-            # otherwise persist downloaded ruaccent models inside VoiceModels/ruaccent
-            # so frozen .exe builds never try to write into ephemeral _MEIPASS!
-            pkg_dir = Path(ruaccent_pkg.__file__).resolve().parent
-            if (pkg_dir / "nn").is_dir():
-                workdir_path = pkg_dir
-            else:
-                workdir_path = VOICE_MODELS_ROOT / "ruaccent"
-                workdir_path.mkdir(parents=True, exist_ok=True)
-
-            need_dl = not (workdir_path / "nn").is_dir()
-            prev_hf = os.environ.pop("HF_HUB_OFFLINE", None) if need_dl else None
-            prev_tf = os.environ.pop("TRANSFORMERS_OFFLINE", None) if need_dl else None
-            prev_const = None
-            if need_dl:
-                try:
-                    from huggingface_hub import constants as hf_constants
-                    prev_const = getattr(hf_constants, "HF_HUB_OFFLINE", False)
-                    hf_constants.HF_HUB_OFFLINE = False
-                except Exception:
-                    pass
-            try:
-                acc = RUAccent()
-                acc.load(
-                    omograph_model_size="turbo3.1",
-                    use_dictionary=True,
-                    device="CPU",
-                    workdir=str(workdir_path),
-                    tiny_mode=False,
-                )
-            finally:
-                if prev_const is not None:
-                    try:
-                        from huggingface_hub import constants as hf_constants
-                        hf_constants.HF_HUB_OFFLINE = prev_const
-                    except Exception:
-                        pass
-                if prev_hf is not None:
-                    os.environ["HF_HUB_OFFLINE"] = prev_hf
-                if prev_tf is not None:
-                    os.environ["TRANSFORMERS_OFFLINE"] = prev_tf
-            # transformers compat shim for token_type_ids (bound per-tokenizer, no loop closure bug)
-            class _TokenTypeIdsShim:
-                def __init__(self, wrapped_tok):
-                    self._wrapped_tok = wrapped_tok
-
-                def __call__(self, *args, **kwargs):
-                    enc = self._wrapped_tok(*args, **kwargs)
-                    if "token_type_ids" not in enc:
-                        enc["token_type_ids"] = np.zeros_like(enc["input_ids"])
-                    return enc
-
-                def __getattr__(self, name):
-                    return getattr(self._wrapped_tok, name)
-
-            for attr in ("accent_model", "omograph_model", "stress_usage_predictor"):
-                m = getattr(acc, attr, None)
-                sess = getattr(m, "session", None)
-                tok = getattr(m, "tokenizer", None)
-                if sess is not None and tok is not None:
-                    if "token_type_ids" in {i.name for i in sess.get_inputs()}:
-                        m.tokenizer = _TokenTypeIdsShim(tok)
-            self._accent = acc
-        return self._accent
+        return get_shared_ruaccent()
 
     def _start_ruaccent_warmup(self) -> None:
-        """Warm up RUAccent silently in a low-priority background thread after PocketTTS is already ready."""
-        if self._accent is not None or self._accent_loading:
-            return
-        self._accent_loading = True
+        """Warm up the shared RUAccent silently in a low-priority background thread after PocketTTS is already ready."""
+        with self._accent_lock:
+            if is_shared_ruaccent_loaded() or self._accent_loading:
+                return
+            self._accent_loading = True
 
         def _warm() -> None:
             try:
@@ -361,7 +359,8 @@ class PocketRuEngine:
             except Exception as exc:
                 print(f"[PocketRuEngine] Background RUAccent warmup failed: {exc}")
             finally:
-                self._accent_loading = False
+                with self._accent_lock:
+                    self._accent_loading = False
 
         threading.Thread(target=_warm, daemon=True).start()
 
@@ -376,10 +375,9 @@ class PocketRuEngine:
             return ph
 
         prepared = re.sub(_MANUAL_STRESS_SKIP_REGEX, _hide, prepared)
-        acc = self._accent
-        if acc is not None:
+        if is_shared_ruaccent_loaded():
             try:
-                prepared = acc.process_all(prepared, skip_regex=_RUACCENT_SKIP_REGEX)
+                prepared = process_russian_stress(prepared, skip_regex=_RUACCENT_SKIP_REGEX)
             except Exception as exc:
                 print(f"[PocketRuEngine] RUAccent fallback: {exc}")
         elif not self._accent_loading:
@@ -396,7 +394,35 @@ class PocketRuEngine:
                 res = res[:pos] + COMBINING_ACUTE + res[pos:]
         return res
 
-    def load(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
+    def _get_voices_fast(self) -> Dict[str, Dict[str, str]]:
+        now = time.monotonic()
+        ts, cached = self._voices_cache
+        if cached and (now - ts) < 1.5:
+            return cached
+        voices = self.discover_voices()
+        self._voices_cache = (now, voices)
+        return voices
+
+    def _resolve_voice_entry(self, voice_key: str) -> Tuple[str, Path, int, str]:
+        voices = self._get_voices_fast()
+        if voice_key not in voices:
+            voices = self.discover_voices()
+            self._voices_cache = (time.monotonic(), voices)
+        if voice_key not in voices:
+            if not voices:
+                raise RuntimeError("Нет доступных голосов для xVibePocketTTS.")
+            voice_key = next(iter(voices))
+        path = Path(voices[voice_key]["path"])
+        mtime_ns = path.stat().st_mtime_ns
+        cache_key = f"{voice_key}:{mtime_ns}"
+        return voice_key, path, mtime_ns, cache_key
+
+    def load(
+        self,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        initial_voice: Optional[str] = None,
+    ) -> None:
+        preload_bg_voice: Optional[str] = None
         with self._lock:
             if self._ready:
                 return
@@ -409,6 +435,9 @@ class PocketRuEngine:
                 progress_cb("Загрузка xVibePocketTTS (PyTorch)...")
 
             import torch
+            # Disable pocket_tts beartype runtime type-checking via its native env switch
+            # (cuts import ~18% and 4T TTFA ~14% with identical audio output).
+            os.environ.setdefault("POCKET_TTS_NO_BEARTYPE", "1")
             from pocket_tts import TTSModel
 
             yaml_path = _write_local_yaml(self.models_dir, POCKET_CONFIG_PATH)
@@ -419,53 +448,121 @@ class PocketRuEngine:
             )
             if device == "cpu":
                 sched = get_cpu_scheduler()
-                if sched.is_active:
-                    alloc = sched.get_allocation(refresh=True)
-                    torch.set_num_threads(alloc.num_threads)
+                alloc = sched.get_allocation(refresh=sched.is_active)
+                # pocket_tts sets torch.set_num_threads(1) at import; restore optimal 3T sweet spot
+                sched.set_torch_threads_override(min(3, max(2, alloc.num_threads)))
             self._model = TTSModel.load_model(
                 config=yaml_path, temp=0.5, eos_threshold=-1.0
             ).to(device)
             self._model.eval()
+            self._build_fast_runner(device)
             self.active_provider = "GPU CUDA" if device == "cuda" else "CPU"
             self._ready = True
+
+            # Preload initial voice immediately when fast (.safetensors or cached state exists).
+            if initial_voice:
+                try:
+                    resolved_k, vpath, mtime_ns, _ = self._resolve_voice_entry(initial_voice)
+                    state_cache = self.cloned_dir / f".{vpath.stem}_{mtime_ns}.state.safetensors"
+                    if vpath.suffix.lower() == ".safetensors" or state_cache.exists():
+                        self._get_voice_state_and_hm(resolved_k)
+                    else:
+                        preload_bg_voice = resolved_k
+                except Exception as exc:
+                    print(f"[PocketRuEngine] Initial voice preload skipped: {exc}")
+
             # Warm up RUAccent silently in the background so PocketTTS is ready to speak IMMEDIATELY!
             self._start_ruaccent_warmup()
             if progress_cb:
                 progress_cb(f"xVibePocketTTS готов ({self.active_provider})!")
 
-    def _get_voice_state(self, voice_key: str) -> dict:
-        voices = self.discover_voices()
-        if voice_key not in voices:
-            if not voices:
-                raise RuntimeError("Нет доступных голосов для xVibePocketTTS.")
-            voice_key = next(iter(voices))
-        path = Path(voices[voice_key]["path"])
-        cache_key = f"{voice_key}:{path.stat().st_mtime_ns}"
+        if preload_bg_voice:
+            def _preload_voice() -> None:
+                try:
+                    with self._lock:
+                        if self._ready and self._model is not None:
+                            self._get_voice_state_and_hm(preload_bg_voice)
+                except Exception as exc:
+                    print(f"[PocketRuEngine] Background voice preload failed: {exc}")
+
+            threading.Thread(target=_preload_voice, daemon=True).start()
+
+    def _get_voice_state_and_hm(self, voice_key: str) -> Tuple[str, dict, Optional[list]]:
+        voice_key, path, mtime_ns, cache_key = self._resolve_voice_entry(voice_key)
         if cache_key in self._voice_states:
             self._voice_states.move_to_end(cache_key)
-            return self._voice_states[cache_key]
+            state = self._voice_states[cache_key]
+            hm = self._voice_hm_states.get(cache_key)
+            if hm is None and self._fast_runner is not None and self._fast_runner.supported:
+                hm = self._fast_runner.prep_voice_hm(state)
+                self._voice_hm_states[cache_key] = hm
+            if cache_key in self._voice_hm_states:
+                self._voice_hm_states.move_to_end(cache_key)
+            return cache_key, state, hm
+
         # Evict stale entries for same voice_key when sample file was edited
-        for old_k in [k for k in self._voice_states if k.startswith(f"{voice_key}:")]:
+        stale_prefix = f"{voice_key}:"
+        for old_k in [k for k in self._voice_states if k.startswith(stale_prefix)]:
             self._voice_states.pop(old_k, None)
-        # If user dropped an mp3/ogg/flac, convert once to a temporary clean 24kHz wav
-        # so pocket_tts loads it reliably without external ffmpeg!
-        if path.suffix.lower() in (".mp3", ".ogg", ".flac", ".aiff"):
-            data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-            mono = np.mean(data, axis=1)
-            # Cap prompt at 25 seconds for best cloning speed & stability
-            max_samples = int(sr * 25)
-            if mono.size > max_samples:
-                mono = mono[:max_samples]
-            wav_cache = self.cloned_dir / f".{path.stem}_24k.wav"
-            sf.write(str(wav_cache), mono, sr, subtype="PCM_16")
-            prompt_path = wav_cache
+            self._voice_hm_states.pop(old_k, None)
+        for old_pk in [pk for pk in self._phrase_cache if pk[1].startswith(stale_prefix)]:
+            self._phrase_cache.pop(old_pk, None)
+
+        suffix = path.suffix.lower()
+        if suffix == ".safetensors":
+            state = self._model.get_state_for_audio_prompt(path)
         else:
-            prompt_path = path
-        self._voice_states[cache_key] = self._model.get_state_for_audio_prompt(prompt_path)
+            state_cache = self.cloned_dir / f".{path.stem}_{mtime_ns}.state.safetensors"
+            if state_cache.exists():
+                try:
+                    state = self._model.get_state_for_audio_prompt(state_cache)
+                except Exception:
+                    state_cache.unlink(missing_ok=True)
+                    state = None
+            else:
+                state = None
+
+            if state is None:
+                # If user dropped an mp3/ogg/flac, convert once to a temporary clean 24kHz wav
+                # so pocket_tts loads it reliably without external ffmpeg!
+                if suffix in (".mp3", ".ogg", ".flac", ".aiff"):
+                    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+                    mono = np.mean(data, axis=1)
+                    # Cap prompt at 25 seconds for best cloning speed & stability
+                    max_samples = int(sr * 25)
+                    if mono.size > max_samples:
+                        mono = mono[:max_samples]
+                    wav_cache = self.cloned_dir / f".{path.stem}_24k.wav"
+                    sf.write(str(wav_cache), mono, sr, subtype="PCM_16")
+                    prompt_path = wav_cache
+                else:
+                    prompt_path = path
+                state = self._model.get_state_for_audio_prompt(prompt_path)
+                try:
+                    for old_sc in self.cloned_dir.glob(f".{path.stem}_*.state.safetensors"):
+                        old_sc.unlink(missing_ok=True)
+                    from pocket_tts.models.tts_model import export_model_state
+
+                    export_model_state(state, state_cache)
+                except Exception as exc:
+                    print(f"[PocketRuEngine] Disk voice-state cache write failed: {exc}")
+
+        self._voice_states[cache_key] = state
         self._voice_states.move_to_end(cache_key)
+        hm = None
+        if self._fast_runner is not None and self._fast_runner.supported:
+            hm = self._fast_runner.prep_voice_hm(state)
+            self._voice_hm_states[cache_key] = hm
+            self._voice_hm_states.move_to_end(cache_key)
+
         while len(self._voice_states) > self._voice_states_max:
-            self._voice_states.popitem(last=False)
-        return self._voice_states[cache_key]
+            evicted_k, _ = self._voice_states.popitem(last=False)
+            self._voice_hm_states.pop(evicted_k, None)
+        return cache_key, state, hm
+
+    def _get_voice_state(self, voice_key: str) -> dict:
+        _, state, _ = self._get_voice_state_and_hm(voice_key)
+        return state
 
     @staticmethod
     def save_cloned_voice_sample(
@@ -477,9 +574,6 @@ class PocketRuEngine:
         dst_dir: Path = POCKET_CLONED_DIR,
     ) -> Tuple[Path, float]:
         """Convert, trim, normalize and save a clean 24 kHz mono WAV clone sample into cloned_voices/."""
-        from scipy.signal import resample_poly
-        import math
-
         src = Path(src_path)
         if not src.exists():
             raise FileNotFoundError(f"Файл не найден: {src}")
@@ -520,8 +614,14 @@ class PocketRuEngine:
 
         # Resample to 24000 Hz
         if sr != SAMPLE_RATE and mono.size > 0:
-            g = math.gcd(int(sr), SAMPLE_RATE)
-            mono = resample_poly(mono, SAMPLE_RATE // g, int(sr) // g).astype(np.float32)
+            try:
+                import soxr
+                mono = soxr.resample(mono, int(sr), SAMPLE_RATE, quality="HQ").astype(np.float32, copy=False)
+            except Exception:
+                import math
+                from scipy.signal import resample_poly
+                g = math.gcd(int(sr), SAMPLE_RATE)
+                mono = resample_poly(mono, SAMPLE_RATE // g, int(sr) // g).astype(np.float32)
 
         mono = normalize_voice_level(mono, target_rms=0.14)
         sf.write(str(out_path), mono, SAMPLE_RATE, subtype="PCM_16")
@@ -553,8 +653,40 @@ class PocketRuEngine:
         with self._lock:
             # Apply live temperature without reloading the model!
             self._model.temp = temp_val
-            state = self._get_voice_state(voice)
+            voice_cache_key, state, voice_hm = self._get_voice_state_and_hm(voice)
+            phrase_key = (
+                clean,
+                voice_cache_key,
+                int(round(speed_val * 100)),
+                int(round(temp_val * 100)),
+            )
+            cached = self._phrase_cache.get(phrase_key)
+            if cached is not None:
+                self._phrase_cache.move_to_end(phrase_key)
+                yield cached, SAMPLE_RATE
+                return
+
             need_fx_whole = abs(speed_val - 1.0) >= 0.04
+            use_fast = (
+                self._fast_runner is not None
+                and self._fast_runner.supported
+                and voice_hm is not None
+            )
+            should_cache = len(text_segments) == 1 and len(clean) <= 120
+            max_cache_samples = int(SAMPLE_RATE * 6.0)
+            cached_parts: List[np.ndarray] = []
+            cached_len = 0
+
+            def _record(pkt: np.ndarray) -> None:
+                nonlocal should_cache, cached_len
+                if not should_cache:
+                    return
+                cached_len += pkt.size
+                if cached_len <= max_cache_samples:
+                    cached_parts.append(pkt)
+                else:
+                    should_cache = False
+                    cached_parts.clear()
 
             for seg in text_segments:
                 prepared = self._prepare_russian_text(seg)
@@ -563,23 +695,62 @@ class PocketRuEngine:
                 letters_only = re.sub(r"[^а-яА-ЯёЁa-zA-Z]", "", seg)
                 if len(letters_only) <= 5:
                     prepared = "    " + prepared
+
                 if need_fx_whole:
                     # When time-stretching speed, process each sentence as a whole to avoid seam clicks
                     all_chunks: List[np.ndarray] = []
-                    for chunk_tensor in self._model.generate_audio_stream(
-                        state, prepared, copy_state=True
-                    ):
-                        arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
-                        if arr.ndim == 1 and arr.size > 0:
-                            all_chunks.append(arr)
+                    stream_iter = None
+                    if use_fast:
+                        try:
+                            for chunk_tensor in self._fast_runner.generate_audio_stream(
+                                voice_hm, prepared
+                            ):
+                                arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                                if arr.ndim == 1 and arr.size > 0:
+                                    all_chunks.append(arr)
+                            stream_iter = True
+                        except Exception as exc:
+                            if all_chunks:
+                                raise
+                            print(f"[PocketRuEngine] Fast runner fallback (fx): {exc}")
+                            stream_iter = None
+                    if stream_iter is None:
+                        for chunk_tensor in self._model.generate_audio_stream(
+                            state, prepared, copy_state=True
+                        ):
+                            arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                            if arr.ndim == 1 and arr.size > 0:
+                                all_chunks.append(arr)
                     if all_chunks:
                         full = np.concatenate(all_chunks)
                         full = _phase_vocoder_stretch(full, rate=speed_val)
-                        yield normalize_voice_level(full), SAMPLE_RATE
+                        out_pkt = normalize_voice_level(full)
+                        _record(out_pkt)
+                        yield out_pkt, SAMPLE_RATE
                     continue
 
-                # Seamless continuous streaming (NO per-chunk RMS jumping, NO artificial gaps!)
-                # Small initial buffer (~0.18s) ensures smooth hardware playback from sample 0
+                if use_fast:
+                    yielded_any = False
+                    try:
+                        # Fast runner yields a full 80 ms frame on chunk 1 (4x WASAPI blocks),
+                        # then batches [2, 4, 6] frames — zero redundant 180 ms delay needed!
+                        for chunk_tensor in self._fast_runner.generate_audio_stream(
+                            voice_hm, prepared
+                        ):
+                            arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                            if arr.ndim != 1 or arr.size == 0:
+                                continue
+                            pkt = np.clip(arr.astype(np.float32, copy=False) * 1.15, -0.95, 0.95)
+                            yielded_any = True
+                            _record(pkt)
+                            yield pkt, SAMPLE_RATE
+                        continue
+                    except Exception as exc:
+                        if yielded_any:
+                            raise
+                        print(f"[PocketRuEngine] Fast runner fallback: {exc}")
+
+                # Stock fallback streaming (with small 0.18s initial buffer for smooth playback)
                 acc_chunks: List[np.ndarray] = []
                 acc_len = 0
                 first_sent = False
@@ -599,10 +770,49 @@ class PocketRuEngine:
                             acc_chunks.clear()
                             acc_len = 0
                             first_sent = True
-                            yield np.clip(pkt * 1.15, -0.95, 0.95), SAMPLE_RATE
+                            out_pkt = np.clip(pkt * 1.15, -0.95, 0.95)
+                            _record(out_pkt)
+                            yield out_pkt, SAMPLE_RATE
                     else:
-                        yield np.clip(arr.astype(np.float32) * 1.15, -0.95, 0.95), SAMPLE_RATE
+                        out_pkt = np.clip(arr.astype(np.float32) * 1.15, -0.95, 0.95)
+                        _record(out_pkt)
+                        yield out_pkt, SAMPLE_RATE
 
                 if acc_chunks:
                     pkt = np.concatenate(acc_chunks).astype(np.float32)
-                    yield np.clip(pkt * 1.15, -0.95, 0.95), SAMPLE_RATE
+                    out_pkt = np.clip(pkt * 1.15, -0.95, 0.95)
+                    _record(out_pkt)
+                    yield out_pkt, SAMPLE_RATE
+
+            # Store ONLY completely finished short phrases in RAM LRU cache (0 ms repeat playback)
+            if should_cache and cached_parts:
+                self._phrase_cache[phrase_key] = np.concatenate(cached_parts).astype(
+                    np.float32, copy=False
+                )
+                self._phrase_cache.move_to_end(phrase_key)
+                while len(self._phrase_cache) > self._phrase_cache_max:
+                    self._phrase_cache.popitem(last=False)
+
+    def prewarm_phrases(
+        self,
+        phrases: List[str],
+        voice: str = "male_deep",
+        speed: float = 1.0,
+        temperature: float = 0.45,
+        expand_slang: bool = False,
+    ) -> None:
+        """Pre-synthesize quick phrases into RAM cache so 1-click replies have 0ms latency."""
+        for p in phrases:
+            if not self._ready:
+                return
+            try:
+                for _ in self.synthesize_stream(
+                    p,
+                    voice=voice,
+                    speed=speed,
+                    expand_slang=expand_slang,
+                    temperature=temperature,
+                ):
+                    pass
+            except Exception:
+                pass
