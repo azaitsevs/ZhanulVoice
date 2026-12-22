@@ -38,33 +38,48 @@ def _get_ort():
 
 
 def _register_nvidia_dll_paths() -> None:
-    """Expose venv-bundled nvidia/*/bin and system CUDA bin DLLs for onnxruntime-gpu on Windows."""
+    """Expose torch/lib (highest precedence), nvidia/*/bin, and CUDA bin DLLs for Windows.
+
+    Keeping `torch/lib` ahead of `nvidia/cudnn/bin` prevents WinError 127 when switching
+    from ONNX Runtime GPU (Kokoro/Piper) to PyTorch CUDA (PocketTTS/Qwen3) in one session.
+    """
     if os.name != "nt":
         return
-    candidates: List[Path] = []
-    # Check venv site-packages/nvidia/*/bin (strictly inside tts/.venv)
+    torch_libs: List[Path] = []
+    nv_bins: List[Path] = []
+    cuda_bins: List[Path] = []
     for sp in sys.path:
+        tlib = Path(sp) / "torch" / "lib"
+        if tlib.is_dir():
+            torch_libs.append(tlib)
         nv_root = Path(sp) / "nvidia"
         if nv_root.is_dir():
-            for bin_dir in nv_root.glob("*/bin"):
+            for bin_dir in sorted(nv_root.glob("*/bin")):
                 if bin_dir.is_dir():
-                    candidates.append(bin_dir)
+                    nv_bins.append(bin_dir)
     cuda_path = os.environ.get("CUDA_PATH")
     if cuda_path:
         cbin = Path(cuda_path) / "bin"
         if cbin.is_dir():
-            candidates.append(cbin)
+            cuda_bins.append(cbin)
 
+    ordered = torch_libs + nv_bins + cuda_bins
     path_parts = os.environ.get("PATH", "").split(os.pathsep)
-    for d in candidates:
+    new_prefix: List[str] = []
+    seen = set()
+    for d in ordered:
         s = str(d)
+        if s in seen:
+            continue
+        seen.add(s)
         try:
             os.add_dll_directory(s)
         except Exception:
             pass
         if s not in path_parts:
-            path_parts.insert(0, s)
-    os.environ["PATH"] = os.pathsep.join(path_parts)
+            new_prefix.append(s)
+    if new_prefix:
+        os.environ["PATH"] = os.pathsep.join(new_prefix + path_parts)
 
 
 REPO_ID = "zaakirio/kokoro-ru"

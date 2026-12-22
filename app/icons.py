@@ -19,7 +19,6 @@ from PySide6.QtGui import (
 )
 
 ICON_PATH = Path(__file__).resolve().parent / "zhanulvoice.ico"
-LEGACY_ICON_PATH = Path(__file__).resolve().parent / "kokoro.ico"
 CLONER_ICON_PATH = Path(__file__).resolve().parent / "cloner.ico"
 
 # Writable cache dir for runtime-generated UI arrow/checkmark PNGs (works cleanly in PyInstaller onefile!)

@@ -56,7 +56,7 @@ ZhanulVoice объединяет локальный синтез и клонир
       <ul>
         <li>100% локально и бесплатно для личного использования (Source-Available) — без токенов и облачных API.</li>
         <li>Умный CPU-планировщик (автоматически находит свободные ядра / E-ядра, чтобы синтез не конфликтовал с игрой за FPS) + автоустановка NVIDIA CUDA прямо внутри окна.</li>
-        <li>Оверлей на ` (ё) через WS_EX_NOACTIVATE — игра не сворачивается и не ставится на паузу.</li>
+        <li>Настраиваемый оверлей (по умолчанию ` / ё или любой свой бинд) через WS_EX_NOACTIVATE + двойной перехват WH_KEYBOARD_LL / RegisterHotKey и усиленный Z-order для DX12.</li>
         <li>WASAPI Process Loopback + Auto-Ducking + установка ZhanulMicro в 1 клик с сохранением наушников по умолчанию.</li>
       </ul>
     </td>
@@ -87,11 +87,11 @@ ZhanulVoice объединяет локальный синтез и клонир
 
 ---
 
-### `02` &nbsp; Игровой оверлей на ` (ё) без потери фокуса
+### `02` &nbsp; Игровой оверлей (свой бинд / ` / Ctrl+Shift+Space) без потери фокуса
 
-Компактная полоса открывается поверх оконных и borderless-игр через WS_EX_NOACTIVATE — игра не сворачивается, не теряет фокус и не ставится на паузу.
+Компактная полоса открывается поверх оконных и borderless DX12-игр через WS_EX_NOACTIVATE — игра не сворачивается, не теряет фокус и не ставится на паузу.
 
-- Мгновенный вызов клавишей ` (ё) или Ctrl+Shift+Space с низкоуровневым перехватом клавиатуры
+- Назначайте любую клавишу или комбинацию прямо в настройках (по умолчанию ` (ё) или Ctrl+Shift+Space) с двойным перехватом WH_KEYBOARD_LL + RegisterHotKey
 - Живая неоновая аудиоволна, смена голоса, запуск трансляции активного окна и закреплённые звуки 1–9
 - Ввод фразы по Enter, стоп всего звука 0 / Alt+0 и автоскрытие сразу после отправки
 
@@ -209,14 +209,14 @@ WASAPI Process Loopback захватывает звук только одног�
 </p>
 
 <p align="center">
-  <a href="./assets/screenshots/06_appearance_themes.png"><img src="./assets/screenshots/06_appearance_themes.png" alt="7 тем оформления, свой цвет и обои со стеклом" width="820" /></a>
+  <a href="./assets/screenshots/06_appearance_themes.png"><img src="./assets/screenshots/06_appearance_themes.png" alt="8 тем оформления, свой цвет и обои со стеклом" width="820" /></a>
   <br />
-  <sub><em>Cyber Violet, Neon Wave, Emerald Night, Warm Amber, Ruby Obsidian, Graphite Minimal и Daylight + свои обои с настройкой dim, blur и прозрачности.</em></sub>
+  <sub><em>Cyber Violet, Neon Wave, Emerald Night, Warm Amber, Ruby Obsidian, Graphite Minimal, Studio Paper и Daylight + свои обои с настройкой dim, blur и прозрачности.</em></sub>
 </p>
 
-- **7 тем оформления:** `Cyber Violet` · `Neon Wave` · `Emerald Night` · `Warm Amber` · `Ruby Obsidian` · `Graphite Minimal` · `Daylight` + свой акцент, обои, blur, dim и glass-панели.
+- **8 тем оформления:** `Cyber Violet` · `Neon Wave` · `Emerald Night` · `Warm Amber` · `Ruby Obsidian` · `Graphite Minimal` · `Studio Paper` · `Daylight` + свой акцент, обои, blur, dim и glass-панели.
 - **12 языков интерфейса:** Русский · English · 中文 · Español · Deutsch · Français · Português · 日本語 · 한국어 · العربية · Čeština · Slovenčina.
-- **Горячие клавиши:** ` (ё) / Ctrl+Shift+Space — оверлей без потери фокуса · 1–9 — слоты саундпада · 0 / Alt+0 — экстренный стоп всего звука.
+- **Горячие клавиши:** Настраиваемая клавиша оверлея (по умолчанию ` / ё или Ctrl+Shift+Space) · 1–9 — слоты саундпада · 0 / Alt+0 — экстренный стоп всего звука.
 
 <details>
   <summary><strong>Запуск и сборка установщика из исходников (прозрачность и проверка)</strong></summary>
@@ -232,7 +232,7 @@ pip install -r requirements.txt
 python -m app.main
 
 # 2. Или самостоятельная сборка ZhanulVoice-Setup.exe локально
-build_release_exe.bat
+packaging\build_release_exe.bat
 ```
 
   <p>Стек: <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code> · <code>Win32 CPU Affinity</code></p>

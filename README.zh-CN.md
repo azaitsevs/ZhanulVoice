@@ -56,7 +56,7 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
       <ul>
         <li>100% 本地运行且个人免费使用（源码可见），无需云端 API 或订阅费用。</li>
         <li>智能游戏感知 CPU 调度（自动检测空闲核心 / Intel E 核，避免与游戏争夺帧率）+ 内置 NVIDIA CUDA 自动安装与代理/镜像手动安装向导。</li>
-        <li>基于 WS_EX_NOACTIVATE 的 ` 键浮层 — 呼出时游戏不最小化、不暂停。</li>
+        <li>基于 WS_EX_NOACTIVATE 的自定义快捷键浮层（默认 <code>`</code>）+ WH_KEYBOARD_LL / RegisterHotKey 双重捕获与 DX12 置顶强化，游戏不最小化、不暂停。</li>
         <li>WASAPI 进程回环 + 自动闪避 Auto-Ducking + 一键安装 ZhanulMicro 且保留原默认耳机。</li>
       </ul>
     </td>
@@ -87,11 +87,11 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
 
 ---
 
-### `02` &nbsp; 无焦点游戏内浮层（` / Ctrl+Shift+Space）
+### `02` &nbsp; 无焦点游戏内浮层（自定义快捷键 / ` / Ctrl+Shift+Space）
 
-基于 Windows WS_EX_NOACTIVATE 打造的紧凑悬浮条，可在窗口化与无边框全屏游戏上方直接呼出，游戏不最小化、不暂停、不丢焦点。
+基于 Windows WS_EX_NOACTIVATE 打造的紧凑悬浮条，可在窗口化与无边框 DX12 游戏上方直接呼出，游戏不最小化、不暂停、不丢焦点。
 
-- 通过 ` 键或 Ctrl+Shift+Space 底层键盘钩子秒速呼出
+- 可在设置内绑定任意按键或组合键（默认 ` 或 Ctrl+Shift+Space），采用 WH_KEYBOARD_LL + RegisterHotKey 双重捕获
 - 集成实时霓虹声波、音色切换、单窗口音频推流开关与置顶 1–9 音效按钮
 - 按 Enter 发声、按 0 / Alt+0 立即静音，发送后支持自动隐藏
 
@@ -209,14 +209,14 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
 </p>
 
 <p align="center">
-  <a href="./assets/screenshots/06_appearance_themes.png"><img src="./assets/screenshots/06_appearance_themes.png" alt="7 套主题、自定义强调色与毛玻璃壁纸" width="820" /></a>
+  <a href="./assets/screenshots/06_appearance_themes.png"><img src="./assets/screenshots/06_appearance_themes.png" alt="8 套主题、自定义强调色与毛玻璃壁纸" width="820" /></a>
   <br />
-  <sub><em>内置 Cyber Violet、Neon Wave、Emerald Night 等 7 套主题，支持自定义强调色、壁纸背景以及暗化、模糊和毛玻璃透明度调节。</em></sub>
+  <sub><em>内置 Cyber Violet、Neon Wave、Emerald Night、Studio Paper 等 8 套主题，支持自定义强调色、壁纸背景以及暗化、模糊和毛玻璃透明度调节。</em></sub>
 </p>
 
-- **7 套内置主题：** `Cyber Violet` · `Neon Wave` · `Emerald Night` · `Warm Amber` · `Ruby Obsidian` · `Graphite Minimal` · `Daylight` + 支持自定义强调色、壁纸背景、模糊、暗化与毛玻璃面板。
+- **8 套内置主题：** `Cyber Violet` · `Neon Wave` · `Emerald Night` · `Warm Amber` · `Ruby Obsidian` · `Graphite Minimal` · `Studio Paper` · `Daylight` + 支持自定义强调色、壁纸背景、模糊、暗化与毛玻璃面板。
 - **12 种界面语言：** Русский · English · 中文 · Español · Deutsch · Français · Português · 日本語 · 한국어 · العربية · Čeština · Slovenčina.
-- **快捷键：** ` / Ctrl+Shift+Space — 无焦点游戏浮层 · 1–9 — 音效板槽位 · 0 / Alt+0 — 全局紧急静音。
+- **快捷键：** 自定义游戏浮层按键（默认 ` / Ctrl+Shift+Space）· 1–9 — 音效板槽位 · 0 / Alt+0 — 全局紧急静音。
 
 <details>
   <summary><strong>从源码运行与自主构建安装程序（公开可验证）</strong></summary>
@@ -232,7 +232,7 @@ pip install -r requirements.txt
 python -m app.main
 
 # 2. 或在本地自主构建 ZhanulVoice-Setup.exe
-build_release_exe.bat
+packaging\build_release_exe.bat
 ```
 
   <p>技术栈： <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code> · <code>Win32 CPU Affinity</code></p>

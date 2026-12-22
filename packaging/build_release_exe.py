@@ -11,7 +11,7 @@ well under GitHub Releases' 2 GB file limit):
     `VoiceModels/` beside `ZhanulVoice.exe` and (if an NVIDIA GPU is detected without CUDA)
     downloads NVIDIA CUDA acceleration once in the background!
 
-Run via: build_release_exe.bat
+Run via: packaging\build_release_exe.bat
 """
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+PACKAGING_DIR = Path(__file__).resolve().parent
+ROOT = PACKAGING_DIR.parent
 ICON = ROOT / "app" / "zhanulvoice.ico"
 CPU_VENV = ROOT / ".build_cpu_venv"
 
@@ -151,6 +152,12 @@ def main() -> int:
         "--onedir",
         "--name",
         "ZhanulVoice",
+        "--distpath",
+        str(ROOT / "dist"),
+        "--workpath",
+        str(ROOT / "build"),
+        "--specpath",
+        str(ROOT / "build"),
         f"--icon={ICON}",
         "--add-data",
         f"{ROOT / 'scripts' / 'setup_kokoromicro.ps1'};scripts",
@@ -221,7 +228,7 @@ def main() -> int:
     _run(cmd)
 
     dist_dir = ROOT / "dist" / "ZhanulVoice"
-    iss_path = ROOT / "installer.iss"
+    iss_path = PACKAGING_DIR / "installer.iss"
     iscc_candidates = [
         Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
         Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),

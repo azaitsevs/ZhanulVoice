@@ -70,7 +70,9 @@ class AppConfig:
     monitor_device: str = ""  # Empty = default system output
     monitor_volume: float = 0.85
     steam_watcher_enabled: bool = True  # Auto-speak messages typed in Steam Chat
-    tilde_overlay_enabled: bool = True  # Open chat overlay on ` (ё) key
+    tilde_overlay_enabled: bool = True  # Open chat overlay on custom hotkey (default ` / ё)
+    overlay_hotkey_vk: int = 0xC0  # Win32 VK code for main overlay (default 0xC0 = ` / ё)
+    overlay_hotkey_mods: str = ""  # Modifiers: "", "Ctrl", "Alt", "Shift", "Ctrl+Shift", etc.
     overlay_auto_hide: bool = True  # Hide overlay after pressing Enter
     interrupt_previous: bool = False  # False = finish 1st message + 0.3s pause -> 2nd message
     expand_slang: bool = False  # Expand abbreviations like щас->сейчас (OFF by default)
@@ -102,6 +104,16 @@ class AppConfig:
     ui_radius_scale: str = "normal"  # sharp | normal | rounded
     overlay_opacity: int = 100  # 65..100 (%) overlay window opacity (100 = crisp ClearType text)
     ui_language: str = ""  # Empty = auto-detect Windows UI language on first launch
+
+    def __post_init__(self) -> None:
+        try:
+            vk = int(self.overlay_hotkey_vk)
+        except Exception:
+            vk = 0xC0
+        self.overlay_hotkey_vk = vk if 1 <= vk <= 0xFE else 0xC0
+        self.overlay_hotkey_mods = (
+            self.overlay_hotkey_mods if isinstance(self.overlay_hotkey_mods, str) else ""
+        )
 
     @classmethod
     def load(cls) -> "AppConfig":

@@ -966,6 +966,35 @@ QPushButton#iconBtn:disabled {{
     color: {t.text_disabled};
 }}
 
+/* Interactive Hotkey Binder Button */
+QPushButton#hotkeyBindBtn {{
+    background-color: {elev_bg};
+    border: 1px solid {t.border_strong};
+    border-radius: {t.radius_md}px;
+    padding: 4px 12px;
+    min-height: 22px;
+    color: {t.text_primary};
+    font-weight: 700;
+    font-size: {fs_sm}px;
+}}
+QPushButton#hotkeyBindBtn:hover {{
+    background-color: {t.bg_control_hover};
+    border-color: {t.accent};
+}}
+QPushButton#hotkeyBindBtn:focus {{
+    border: 2px solid {t.focus_ring};
+}}
+QPushButton#hotkeyBindBtn:disabled {{
+    background-color: {surf_bg};
+    border-color: {t.border_subtle};
+    color: {t.text_disabled};
+}}
+QPushButton#hotkeyBindBtn[recording="true"] {{
+    background-color: {t.accent_soft_bg};
+    border: 2px solid {t.accent};
+    color: {t.text_primary};
+}}
+
 /* Theme Preset Swatch Buttons */
 QPushButton#themePresetBtn {{
     background-color: {elev_bg};

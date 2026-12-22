@@ -120,7 +120,9 @@ def apply_brightness(audio: np.ndarray, sample_rate: int, brightness: float) -> 
 def normalize_voice_level(audio: np.ndarray, target_rms: float = 0.14) -> np.ndarray:
     if audio.size == 0:
         return audio.astype(np.float32)
-    out = audio.astype(np.float32, copy=True)
+    out = np.asarray(audio, dtype=np.float32).copy()
+    if not np.isfinite(out).all():
+        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
     rms = float(np.sqrt(np.mean(out ** 2)))
     if rms > 1e-4:
         gain = min(target_rms / rms, 4.0)
@@ -140,7 +142,9 @@ def apply_voice_fx(
     """Apply user voice customization (pitch + timbre brightness + clean level normalization)."""
     if audio.size == 0:
         return audio.astype(np.float32)
-    out = audio
+    out = np.asarray(audio, dtype=np.float32)
+    if not np.isfinite(out).all():
+        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
     if abs(pitch_semitones) >= 0.05:
         out = shift_pitch(out, sample_rate, pitch_semitones)
     if abs(brightness) >= 0.1:

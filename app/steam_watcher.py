@@ -16,7 +16,16 @@ WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+WM_APP_SYNC_HOTKEY = 0x8001
+WM_APP_REHOOK = 0x8002
+HOTKEY_ID_MAIN = 0x5A01
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+THREAD_PRIORITY_HIGHEST = 2
 
 VK_BACK = 0x08
 VK_TAB = 0x09
@@ -24,9 +33,12 @@ VK_RETURN = 0x0D
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
+VK_PAUSE = 0x13
 VK_CAPITAL = 0x14
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_PRIOR = 0x21
+VK_NEXT = 0x22
 VK_END = 0x23
 VK_HOME = 0x24
 VK_LEFT = 0x25
@@ -34,13 +46,16 @@ VK_UP = 0x26
 VK_RIGHT = 0x27
 VK_DOWN = 0x28
 VK_SNAPSHOT = 0x2C
+VK_INSERT = 0x2D
 VK_DELETE = 0x2E
 VK_A = 0x41
 VK_C = 0x43
 VK_V = 0x56
 VK_X = 0x58
+VK_Z = 0x5A
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
+VK_F4 = 0x73
 VK_NUMLOCK = 0x90
 VK_SCROLL = 0x91
 VK_LSHIFT = 0xA0
@@ -51,7 +66,7 @@ VK_LMENU = 0xA4
 VK_RMENU = 0xA5
 VK_OEM_3 = 0xC0  # ` / ~ / ё key under Esc
 
-MODIFIER_VKS: Set[int] = {
+PURE_MODIFIER_VKS: Set[int] = {
     VK_SHIFT,
     VK_LSHIFT,
     VK_RSHIFT,
@@ -63,6 +78,9 @@ MODIFIER_VKS: Set[int] = {
     VK_RMENU,
     VK_LWIN,
     VK_RWIN,
+}
+
+MODIFIER_VKS: Set[int] = PURE_MODIFIER_VKS | {
     VK_CAPITAL,
     VK_NUMLOCK,
     VK_SCROLL,
@@ -138,6 +156,10 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetKeyState.argtypes = [ctypes.c_int]
 user32.GetKeyState.restype = ctypes.c_short
+user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+user32.MapVirtualKeyW.restype = wt.UINT
+user32.GetKeyNameTextW.argtypes = [wt.LONG, wt.LPWSTR, ctypes.c_int]
+user32.GetKeyNameTextW.restype = ctypes.c_int
 user32.ToUnicodeEx.argtypes = [
     wt.UINT,
     wt.UINT,
@@ -154,6 +176,10 @@ user32.CloseClipboard.argtypes = []
 user32.CloseClipboard.restype = wt.BOOL
 user32.GetClipboardData.argtypes = [wt.UINT]
 user32.GetClipboardData.restype = wt.HANDLE
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.RegisterHotKey.restype = wt.BOOL
+user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wt.BOOL
 
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.OpenProcess.restype = wt.HANDLE
@@ -168,6 +194,10 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
 kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wt.DWORD
+kernel32.GetCurrentThread.argtypes = []
+kernel32.GetCurrentThread.restype = wt.HANDLE
+kernel32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
+kernel32.SetThreadPriority.restype = wt.BOOL
 kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
@@ -252,10 +282,15 @@ SW_SHOWNOACTIVATE = 4
 SW_SHOW = 5
 SW_RESTORE = 9
 HWND_TOPMOST = wt.HWND(-1)
+HWND_NOTOPMOST = wt.HWND(-2)
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOREDRAW = 0x0008
 SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+SWP_NOOWNERZORDER = 0x0200
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
@@ -272,8 +307,8 @@ _SetWindowLongPtr.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
 _SetWindowLongPtr.restype = ctypes.c_ssize_t
 
 
-def show_overlay_no_activate(hwnd: int) -> None:
-    """Show overlay topmost WITHOUT stealing Windows focus from fullscreen/borderless games (e.g. Minecraft)."""
+def show_overlay_no_activate(hwnd: int, *, cycle_topmost: bool = True) -> None:
+    """Show overlay topmost WITHOUT stealing Windows focus from fullscreen/borderless games."""
     if not hwnd:
         return
     try:
@@ -282,7 +317,27 @@ def show_overlay_no_activate(hwnd: int) -> None:
         new_style = ex_style | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
         if new_style != ex_style:
             _SetWindowLongPtr(target, GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                target,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
         user32.ShowWindow(target, SW_SHOWNOACTIVATE)
+        if cycle_topmost:
+            # Force Windows DWM to re-promote the overlay above borderless WS_POPUP DX12 games.
+            user32.SetWindowPos(
+                target,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
+            )
         user32.SetWindowPos(
             target,
             HWND_TOPMOST,
@@ -290,7 +345,26 @@ def show_overlay_no_activate(hwnd: int) -> None:
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        )
+    except Exception:
+        pass
+
+
+def raise_overlay_topmost(hwnd: int) -> None:
+    """Gently re-assert topmost Z-order without cycling/flicker or focus steal."""
+    if not hwnd:
+        return
+    try:
+        target = wt.HWND(hwnd)
+        user32.SetWindowPos(
+            target,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )
     except Exception:
         pass
@@ -371,11 +445,159 @@ def restore_foreground_window(hwnd: int) -> None:
         force_foreground_window(hwnd, topmost=False)
 
 
+_EXTENDED_KEY_VKS: Set[int] = {
+    VK_PRIOR,
+    VK_NEXT,
+    VK_END,
+    VK_HOME,
+    VK_LEFT,
+    VK_UP,
+    VK_RIGHT,
+    VK_DOWN,
+    VK_INSERT,
+    VK_DELETE,
+    VK_SNAPSHOT,
+    VK_NUMLOCK,
+    0x6F,  # Numpad /
+}
+
+_VK_LABEL_MAP: dict[int, str] = {
+    VK_TAB: "Tab",
+    VK_PAUSE: "Pause",
+    VK_CAPITAL: "CapsLock",
+    VK_SPACE: "Space",
+    VK_PRIOR: "PgUp",
+    VK_NEXT: "PgDn",
+    VK_END: "End",
+    VK_HOME: "Home",
+    VK_LEFT: "Left",
+    VK_UP: "Up",
+    VK_RIGHT: "Right",
+    VK_DOWN: "Down",
+    VK_SNAPSHOT: "PrtSc",
+    VK_INSERT: "Insert",
+    VK_DELETE: "Delete",
+    VK_NUMLOCK: "NumLock",
+    VK_SCROLL: "ScrollLock",
+    0x6A: "Num *",
+    0x6B: "Num +",
+    0x6D: "Num -",
+    0x6E: "Num .",
+    0x6F: "Num /",
+    0xBA: ";",
+    0xBB: "=",
+    0xBC: ",",
+    0xBD: "-",
+    0xBE: ".",
+    0xBF: "/",
+    0xDB: "[",
+    0xDC: "\\",
+    0xDD: "]",
+    0xDE: "'",
+    0xE2: "\\",
+}
+
+
+def normalize_hotkey_mods(mods: str) -> str:
+    """Normalize modifier string into canonical order: Ctrl+Alt+Shift."""
+    if not mods:
+        return ""
+    tokens = {t.strip().lower() for t in str(mods).split("+") if t.strip()}
+    ordered = []
+    for canon in ("Ctrl", "Alt", "Shift"):
+        if canon.lower() in tokens:
+            ordered.append(canon)
+    return "+".join(ordered)
+
+
+def is_printable_overlay_vk(vk: int) -> bool:
+    """Return True if a plain VK code normally produces text in the overlay input."""
+    return (
+        vk == VK_OEM_3
+        or (0x30 <= vk <= 0x39)
+        or (0x41 <= vk <= 0x5A)
+        or (0xBA <= vk <= 0xDF)
+        or vk == 0xE2
+        or vk == VK_SPACE
+    )
+
+
+def is_safe_inside_own_app(vk: int, mods: str) -> bool:
+    """Return True if this hotkey won't collide with normal typing/editing inside ZhanulVoice."""
+    norm = normalize_hotkey_mods(mods)
+    parts = set(norm.split("+")) if norm else set()
+    if "Alt" in parts:
+        return True
+    if "Ctrl" in parts and vk not in (
+        VK_A,
+        VK_C,
+        VK_V,
+        VK_X,
+        VK_Z,
+        VK_BACK,
+        VK_LEFT,
+        VK_RIGHT,
+        VK_HOME,
+        VK_END,
+    ):
+        return True
+    if 0x70 <= vk <= 0x87:  # F1..F24
+        return True
+    if vk in (VK_INSERT, VK_PRIOR, VK_NEXT, VK_PAUSE, VK_CAPITAL, VK_SCROLL):
+        return True
+    if 0x6A <= vk <= 0x6F:  # Numpad math ops
+        return True
+    return False
+
+
+def format_hotkey_label(vk: int, mods: str = "", lang: str = "ru") -> str:
+    """Format a Win32 VK + modifiers string into a concise human-readable key badge."""
+    try:
+        vk_int = int(vk)
+    except Exception:
+        vk_int = VK_OEM_3
+    if not (1 <= vk_int <= 0xFE):
+        vk_int = VK_OEM_3
+    if vk_int == VK_OEM_3:
+        key_name = "` (ё)" if lang == "ru" else "`"
+    elif 0x70 <= vk_int <= 0x87:
+        key_name = f"F{vk_int - 0x6F}"
+    elif 0x30 <= vk_int <= 0x39:
+        key_name = chr(vk_int)
+    elif 0x41 <= vk_int <= 0x5A:
+        key_name = chr(vk_int)
+    elif 0x60 <= vk_int <= 0x69:
+        key_name = f"Num {vk_int - 0x60}"
+    elif vk_int in _VK_LABEL_MAP:
+        key_name = _VK_LABEL_MAP[vk_int]
+    else:
+        key_name = ""
+        try:
+            scan = int(user32.MapVirtualKeyW(vk_int, 0))
+            if scan:
+                lparam = scan << 16
+                if vk_int in _EXTENDED_KEY_VKS:
+                    lparam |= 1 << 24
+                buf = ctypes.create_unicode_buffer(64)
+                n = int(user32.GetKeyNameTextW(lparam, buf, 64))
+                if n > 0:
+                    key_name = buf.value.strip()
+        except Exception:
+            key_name = ""
+        if not key_name:
+            key_name = f"Key 0x{vk_int:02X}"
+
+    norm = normalize_hotkey_mods(mods)
+    if not norm:
+        return key_name
+    return f"{norm.replace('+', ' + ')} + {key_name}"
+
+
 class SteamChatWatcher:
     """Watches text typed into Steam Chat windows and emits complete messages on Enter.
 
     Also supports global quick-speak overlay hotkeys:
-      - ` (ё / tilde, VK_OEM_3) when KokoroVoice is not currently focused
+      - Customizable main overlay key/combo (default ` / ё, VK_OEM_3)
       - Ctrl+Shift+Space anytime
     """
 
@@ -394,7 +616,7 @@ class SteamChatWatcher:
         self._on_stop_all_hotkey = on_stop_all_hotkey
 
         self.enabled: bool = True
-        self.tilde_overlay_enabled: bool = True
+        self._tilde_overlay_enabled: bool = True
         self.ignore_slash_commands: bool = True
         self._own_pid: int = os.getpid()
 
@@ -402,9 +624,19 @@ class SteamChatWatcher:
         self._thread_id: Optional[int] = None
         self._hook_id: Optional[int] = None
         self._hook_proc: Optional[HOOKPROC] = None
+        self._registered_hotkey: bool = False
+        self._last_ll_event_ts: float = 0.0
 
         self._overlay_capture: bool = False
         self._suppressed_vks: Set[int] = set()
+
+        # Configurable main overlay hotkey (default: ` / ё, no modifiers)
+        self._overlay_vk: int = VK_OEM_3
+        self._overlay_mods: str = ""
+        self._overlay_req_ctrl: bool = False
+        self._overlay_req_alt: bool = False
+        self._overlay_req_shift: bool = False
+        self._key_capture_cb: Optional[Callable[[int, str], None]] = None
 
         # Configurable global "reset all mic audio" hotkey: [mod/letter/`] + [0..9]
         self._stop_mod_key: str = "Alt"
@@ -417,9 +649,94 @@ class SteamChatWatcher:
         self._last_hwnd: int = 0
         self._last_hotkey_ts: float = 0.0
 
+    @property
+    def tilde_overlay_enabled(self) -> bool:
+        return self._tilde_overlay_enabled
+
+    @tilde_overlay_enabled.setter
+    def tilde_overlay_enabled(self, value: bool) -> None:
+        new_val = bool(value)
+        if new_val != self._tilde_overlay_enabled:
+            self._tilde_overlay_enabled = new_val
+            self._request_hotkey_sync()
+
+    def _request_hotkey_sync(self) -> None:
+        tid = self._thread_id
+        if tid:
+            user32.PostThreadMessageW(tid, WM_APP_SYNC_HOTKEY, 0, 0)
+
+    def _sync_kernel_hotkey(self) -> None:
+        """Keep kernel-level RegisterHotKey fallback synced (non-printable / Ctrl / Alt binds only)."""
+        if self._registered_hotkey:
+            try:
+                user32.UnregisterHotKey(None, HOTKEY_ID_MAIN)
+            except Exception:
+                pass
+            self._registered_hotkey = False
+
+        if not self._tilde_overlay_enabled or self._key_capture_cb is not None or not self._overlay_vk:
+            return
+        if not is_safe_inside_own_app(self._overlay_vk, self._overlay_mods):
+            return
+
+        fs_mods = MOD_NOREPEAT
+        if self._overlay_req_ctrl:
+            fs_mods |= MOD_CONTROL
+        if self._overlay_req_alt:
+            fs_mods |= MOD_ALT
+        if self._overlay_req_shift:
+            fs_mods |= MOD_SHIFT
+        try:
+            ok = user32.RegisterHotKey(None, HOTKEY_ID_MAIN, fs_mods, self._overlay_vk)
+            self._registered_hotkey = bool(ok)
+        except Exception:
+            self._registered_hotkey = False
+
+    def _reinstall_hook(self) -> None:
+        if self._hook_id:
+            try:
+                user32.UnhookWindowsHookEx(self._hook_id)
+            except Exception:
+                pass
+            self._hook_id = None
+        if self._hook_proc is not None:
+            self._hook_id = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._hook_proc, None, 0
+            )
+
     def set_overlay_capture(self, active: bool) -> None:
         """Enable/disable zero-focus-steal keyboard interception while the overlay is open."""
         self._overlay_capture = bool(active)
+
+    def set_overlay_hotkey(self, vk: int, mods: str = "") -> None:
+        """Configure the global main overlay hotkey (Win32 VK + optional Ctrl/Alt/Shift)."""
+        try:
+            vk_int = int(vk)
+        except Exception:
+            vk_int = VK_OEM_3
+        if not (1 <= vk_int <= 0xFE):
+            vk_int = VK_OEM_3
+            norm = ""
+        else:
+            norm = normalize_hotkey_mods(mods)
+        parts = set(norm.split("+")) if norm else set()
+        self._overlay_vk = vk_int
+        self._overlay_mods = norm
+        self._overlay_req_ctrl = "Ctrl" in parts
+        self._overlay_req_alt = "Alt" in parts
+        self._overlay_req_shift = "Shift" in parts
+        self._request_hotkey_sync()
+
+    def start_key_capture(self, on_captured: Callable[[int, str], None]) -> None:
+        """Arm one-shot global key recording for rebinding the main overlay hotkey."""
+        self._overlay_capture = False
+        self._key_capture_cb = on_captured
+        self._request_hotkey_sync()
+
+    def cancel_key_capture(self) -> None:
+        """Cancel active one-shot key recording if any."""
+        self._key_capture_cb = None
+        self._request_hotkey_sync()
 
     def set_stop_hotkey(self, mod_key: str, digit: str) -> None:
         """Configure global stop-all-mic-audio combo: mod_key in {'','Alt','Ctrl','Shift','`','A'..'Z'} + digit '0'..'9'."""
@@ -476,6 +793,19 @@ class SteamChatWatcher:
 
     def _run_loop(self) -> None:
         self._thread_id = kernel32.GetCurrentThreadId()
+        # Shield the global keyboard hook thread from SmartCpuScheduler throttling & elevate it
+        # so Windows's 300ms LowLevelHooksTimeout never silently kills WH_KEYBOARD_LL under game load.
+        try:
+            from app.cpu_scheduler import get_cpu_scheduler
+
+            get_cpu_scheduler().register_protected_current_thread()
+        except Exception:
+            pass
+        try:
+            kernel32.SetThreadPriority(kernel32.GetCurrentThread(), THREAD_PRIORITY_HIGHEST)
+        except Exception:
+            pass
+
         self._hook_proc = HOOKPROC(self._low_level_handler)
         self._hook_id = user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, self._hook_proc, None, 0
@@ -483,23 +813,59 @@ class SteamChatWatcher:
         msg = wt.MSG()
         # Ensure thread message queue exists before signaling ready so PostThreadMessageW never races
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self._sync_kernel_hotkey()
         if hasattr(self, "_ready_ev"):
             self._ready_ev.set()
         if not self._hook_id:
             err = ctypes.get_last_error()
             print(f"[SteamWatcher] Failed to install keyboard hook (err={err})")
-            return
 
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                pass
+                m = int(msg.message)
+                if m == WM_APP_SYNC_HOTKEY:
+                    self._sync_kernel_hotkey()
+                elif m == WM_APP_REHOOK:
+                    self._reinstall_hook()
+                elif m == WM_HOTKEY and int(msg.wParam) == HOTKEY_ID_MAIN:
+                    if self._key_capture_cb is not None or not self._tilde_overlay_enabled:
+                        continue
+                    now = time.monotonic()
+                    if now - self._last_ll_event_ts > 0.25:
+                        self._reinstall_hook()
+                    if now - self._last_hotkey_ts > 0.20:
+                        self._last_hotkey_ts = now
+                        if self._overlay_capture:
+                            self._overlay_capture = False
+                            self._emit_overlay_key("dismiss", "")
+                        else:
+                            hwnd = int(user32.GetForegroundWindow() or 0)
+                            fg_pid = 0
+                            if hwnd:
+                                pid_buf = wt.DWORD(0)
+                                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_buf))
+                                fg_pid = int(pid_buf.value)
+                            if fg_pid == self._own_pid and not is_safe_inside_own_app(
+                                self._overlay_vk, self._overlay_mods
+                            ):
+                                continue
+                            self._overlay_capture = True
+                            if self._on_quick_hotkey:
+                                self._on_quick_hotkey(hwnd)
         finally:
+            if self._registered_hotkey:
+                try:
+                    user32.UnregisterHotKey(None, HOTKEY_ID_MAIN)
+                except Exception:
+                    pass
+                self._registered_hotkey = False
             if self._hook_id:
                 user32.UnhookWindowsHookEx(self._hook_id)
                 self._hook_id = None
 
     def _low_level_handler(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code >= 0:
+            self._last_ll_event_ts = time.monotonic()
             try:
                 kbd = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 vk = int(kbd.vkCode)
@@ -526,6 +892,51 @@ class SteamChatWatcher:
     def _handle_overlay_keydown(
         self, vk: int, scan: int, tid: int, ctrl: bool, shift: bool, alt: bool, win: bool
     ) -> bool:
+        # Handle the bound overlay hotkey BEFORE MODIFIER_VKS so CapsLock / ScrollLock toggle cleanly!
+        if self._overlay_vk and vk == self._overlay_vk and not win:
+            if (
+                ctrl == self._overlay_req_ctrl
+                and alt == self._overlay_req_alt
+                and shift == self._overlay_req_shift
+            ):
+                now = time.monotonic()
+                if now - self._last_hotkey_ts <= 0.20:
+                    return True
+                self._last_hotkey_ts = now
+                if (
+                    not self._overlay_req_ctrl
+                    and not self._overlay_req_alt
+                    and is_printable_overlay_vk(vk)
+                ):
+                    ch = _vk_to_unicode(vk, scan, tid)
+                    self._emit_overlay_key("tilde", ch)
+                else:
+                    self._overlay_capture = False
+                    self._emit_overlay_key("dismiss", "")
+                return True
+            if (
+                not self._overlay_req_ctrl
+                and not self._overlay_req_alt
+                and not self._overlay_req_shift
+                and not ctrl
+                and not alt
+                and shift
+                and is_printable_overlay_vk(vk)
+            ):
+                ch = _vk_to_unicode(vk, scan, tid)
+                if ch:
+                    self._emit_overlay_key("char", ch)
+                return True
+
+        # Secondary overlay hotkey (Ctrl + Shift + Space) toggles overlay off symmetrically
+        if vk == VK_SPACE and ctrl and shift and not alt and not win:
+            now = time.monotonic()
+            if now - self._last_hotkey_ts > 0.20:
+                self._last_hotkey_ts = now
+                self._overlay_capture = False
+                self._emit_overlay_key("dismiss", "")
+            return True
+
         # Never swallow modifier keys themselves so layout switching (Alt+Shift, Ctrl+Shift) & Shift/Caps work
         if vk in MODIFIER_VKS:
             return False
@@ -550,17 +961,6 @@ class SteamChatWatcher:
         # Enter submits typed TTS text
         if vk == VK_RETURN:
             self._emit_overlay_key("submit", "")
-            return True
-
-        # ` / ё key while overlay is already open:
-        # If input is empty -> toggle-close; if typing -> insert ё/Ё
-        if vk == VK_OEM_3 and not ctrl and not alt:
-            ch = _vk_to_unicode(vk, scan, tid)
-            if shift:
-                if ch:
-                    self._emit_overlay_key("char", ch)
-            else:
-                self._emit_overlay_key("tilde", ch)
             return True
 
         # Top-row 0-9 and Numpad 0-9 (no modifiers):
@@ -624,6 +1024,28 @@ class SteamChatWatcher:
         alt = _is_key_down(VK_MENU) or _is_key_down(VK_LMENU) or _is_key_down(VK_RMENU)
         win = _is_key_down(VK_LWIN) or _is_key_down(VK_RWIN)
 
+        # One-shot interactive hotkey binder recording mode
+        if self._key_capture_cb is not None:
+            if vk in PURE_MODIFIER_VKS:
+                return False
+            if vk == VK_ESCAPE and not ctrl and not alt and not shift:
+                cb = self._key_capture_cb
+                self._key_capture_cb = None
+                self._request_hotkey_sync()
+                cb(0, "")
+                return True
+            if win or (alt and vk in (VK_TAB, VK_F4)):
+                return False
+            if vk in (VK_RETURN, VK_BACK, VK_SPACE) and not ctrl and not alt:
+                return True
+            mods = normalize_hotkey_mods(
+                "+".join(m for m, on in (("Ctrl", ctrl), ("Alt", alt), ("Shift", shift)) if on)
+            )
+            cb = self._key_capture_cb
+            self._key_capture_cb = None
+            cb(vk, mods)
+            return True
+
         # Global Stop-All-Mic-Audio Hotkey ([Alt/Ctrl/Letter/`] + [0..9]) — works anywhere without breaking typing!
         if (
             self._stop_digit_vk
@@ -656,24 +1078,25 @@ class SteamChatWatcher:
         if self._overlay_capture:
             return self._handle_overlay_keydown(vk, scan, tid, ctrl, shift, alt, win)
 
-        # Global Overlay Hotkey #1: ` (ё / tilde) when outside KokoroVoice itself
+        # Global Overlay Hotkey #1: customizable main overlay hotkey (default ` / ё)
         if (
             self.tilde_overlay_enabled
-            and vk == VK_OEM_3
-            and not ctrl
-            and not alt
-            and not shift
+            and self._overlay_vk
+            and vk == self._overlay_vk
+            and ctrl == self._overlay_req_ctrl
+            and alt == self._overlay_req_alt
+            and shift == self._overlay_req_shift
             and not win
-            and fg_pid != self._own_pid
+            and (fg_pid != self._own_pid or is_safe_inside_own_app(self._overlay_vk, self._overlay_mods))
         ):
             now = time.monotonic()
             if now - self._last_hotkey_ts > 0.20:
                 self._last_hotkey_ts = now
-                # Arm capture synchronously right now so fast combos like ` -> 1 NEVER leak into the game!
+                # Arm capture synchronously right now so fast combos like key -> 1 NEVER leak into the game!
                 self._overlay_capture = True
                 if self._on_quick_hotkey:
                     self._on_quick_hotkey(int(hwnd or 0))
-            return True  # Suppress stray ` / ё in underlying window
+            return True  # Suppress bound hotkey in underlying window
 
         # Global Overlay Hotkey #2: Ctrl + Shift + Space
         if vk == VK_SPACE and ctrl and shift and not alt and not win:

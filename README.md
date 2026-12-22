@@ -56,7 +56,7 @@ ZhanulVoice combines local AI speech synthesis & voice cloning, a 9-slot soundbo
       <ul>
         <li>100% local & free for personal use (Source-Available) — no tokens, cloud APIs, or subscriptions.</li>
         <li>Smart Game-Aware CPU scheduler (auto-picks free cores / Intel E-cores so TTS never fights your game for FPS) + automatic in-app NVIDIA CUDA setup.</li>
-        <li>No-focus ` (grave) overlay via WS_EX_NOACTIVATE — never minimizes or pauses your game.</li>
+        <li>Customizable no-focus overlay (default <code>`</code> or any key/combo) via WS_EX_NOACTIVATE + dual-layer WH_KEYBOARD_LL / RegisterHotKey &amp; DX12 Z-order hardening.</li>
         <li>WASAPI Process Loopback + Auto-Ducking + 1-click ZhanulMicro install preserving default headphones.</li>
       </ul>
     </td>
@@ -87,11 +87,11 @@ Type any phrase and press Enter to speak straight into ZhanulMicro. The 4-channe
 
 ---
 
-### `02` &nbsp; No-Focus In-Game Overlay (` / Ctrl+Shift+Space)
+### `02` &nbsp; No-Focus In-Game Overlay (Custom Hotkey / ` / Ctrl+Shift+Space)
 
-A compact floating bar opens over windowed and borderless games via WS_EX_NOACTIVATE — your game never minimizes, loses focus, or pauses.
+A compact floating bar opens over windowed and borderless DX12 games via WS_EX_NOACTIVATE — your game never minimizes, loses focus, or pauses.
 
-- Summon instantly with ` (grave) or Ctrl+Shift+Space using low-level keyboard capture
+- Rebind to any key or combo right inside settings (default ` (grave) or Ctrl+Shift+Space) with dual-layer WH_KEYBOARD_LL + RegisterHotKey capture
 - Live neon waveform, voice switcher, active-window broadcast trigger & pinned 1–9 SFX buttons
 - Speak with Enter, silence everything with 0 / Alt+0 & auto-hide immediately after triggering
 
@@ -209,14 +209,14 @@ WASAPI Process Loopback captures audio from a single chosen app (YouTube, Spotif
 </p>
 
 <p align="center">
-  <a href="./assets/screenshots/06_appearance_themes.png"><img src="./assets/screenshots/06_appearance_themes.png" alt="7 Themes, Custom Accent &amp; Frosted Wallpaper" width="820" /></a>
+  <a href="./assets/screenshots/06_appearance_themes.png"><img src="./assets/screenshots/06_appearance_themes.png" alt="8 Themes, Custom Accent &amp; Frosted Wallpaper" width="820" /></a>
   <br />
-  <sub><em>Cyber Violet, Neon Wave, Emerald Night, Warm Amber, Ruby Obsidian, Graphite Minimal & Daylight + custom wallpaper with dim, blur & panel opacity.</em></sub>
+  <sub><em>Cyber Violet, Neon Wave, Emerald Night, Warm Amber, Ruby Obsidian, Graphite Minimal, Studio Paper & Daylight + custom wallpaper with dim, blur & panel opacity.</em></sub>
 </p>
 
-- **7 Built-In Themes:** `Cyber Violet` · `Neon Wave` · `Emerald Night` · `Warm Amber` · `Ruby Obsidian` · `Graphite Minimal` · `Daylight` + custom accent color, wallpaper, blur, dim & glass panels.
+- **8 Built-In Themes:** `Cyber Violet` · `Neon Wave` · `Emerald Night` · `Warm Amber` · `Ruby Obsidian` · `Graphite Minimal` · `Studio Paper` · `Daylight` + custom accent color, wallpaper, blur, dim & glass panels.
 - **12 UI Languages:** Русский · English · 中文 · Español · Deutsch · Français · Português · 日本語 · 한국어 · العربية · Čeština · Slovenčina.
-- **Hotkeys:** ` (grave) / Ctrl+Shift+Space — no-focus overlay · 1–9 — soundboard slots · 0 / Alt+0 — global panic mute.
+- **Hotkeys:** Customizable overlay bind (default ` / Ctrl+Shift+Space) — no-focus overlay · 1–9 — soundboard slots · 0 / Alt+0 — global panic mute.
 
 <details>
   <summary><strong>Run or Build Installer from Source (Transparent & Verifiable)</strong></summary>
@@ -232,7 +232,7 @@ pip install -r requirements.txt
 python -m app.main
 
 # 2. Or build your own standalone ZhanulVoice-Setup.exe locally
-build_release_exe.bat
+packaging\build_release_exe.bat
 ```
 
   <p>Stack: <code>Python 3.11–3.13</code> · <code>PySide6 (Qt 6 + Inter)</code> · <code>WASAPI Process Loopback</code> · <code>PortAudio (sounddevice)</code> · <code>pycaw</code> · <code>ONNX Runtime</code> · <code>PyTorch (CPU / CUDA)</code> · <code>RUAccent</code> · <code>eSpeak-NG</code> · <code>Win32 CPU Affinity</code></p>

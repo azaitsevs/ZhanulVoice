@@ -73,15 +73,21 @@ def register_external_cuda_runtime() -> bool:
             dll_dirs.append(ort_capi)
 
         path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        new_prefix: list[str] = []
+        seen: set[str] = set()
         for d in dll_dirs:
             ds = str(d)
-            if ds not in path_parts:
-                path_parts.insert(0, ds)
+            if ds in seen:
+                continue
+            seen.add(ds)
             try:
                 os.add_dll_directory(ds)
             except Exception:
                 pass
-        os.environ["PATH"] = os.pathsep.join(path_parts)
+            if ds not in path_parts:
+                new_prefix.append(ds)
+        if new_prefix:
+            os.environ["PATH"] = os.pathsep.join(new_prefix + path_parts)
     return True
 
 

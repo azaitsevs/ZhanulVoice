@@ -14,8 +14,7 @@ on:
       - "scripts/**"
       - "icon/**"
       - "requirements.txt"
-      - "build_release_exe.py"
-      - "installer.iss"
+      - "packaging/**"
       - ".github/workflows/build-release.yml"
     tags:
       - "v*"
@@ -71,7 +70,7 @@ jobs:
           ZHANUL_REGEN_ICO: "0"
           ZHANUL_APP_VERSION: ${{ inputs.app_version != '' && inputs.app_version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
         run: |
-          python build_release_exe.py
+          python packaging/build_release_exe.py
 
       - name: Generate SHA-256 Checksum
         shell: pwsh

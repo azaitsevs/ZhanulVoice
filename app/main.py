@@ -84,13 +84,13 @@ from app.config import APP_DIR, APP_NAME, BASE_DIR, MODELS_DIR, VOICE_MODELS_ROO
 from app.cpu_scheduler import get_cpu_scheduler
 from app.i18n import (
     get_default_phrases,
+    get_language,
     is_default_phrases_list,
     set_language,
     tr,
 )
 from app.icons import (
     ICON_PATH,
-    LEGACY_ICON_PATH,
     ensure_combo_arrow_png,
     make_qicon,
     make_ui_icon,
@@ -116,7 +116,10 @@ from app.runtime_setup import (
 )
 from app.steam_watcher import (
     SteamChatWatcher,
+    VK_OEM_3,
     force_foreground_window,
+    format_hotkey_label,
+    raise_overlay_topmost,
     show_overlay_no_activate,
 )
 from app.theme import (
@@ -333,6 +336,7 @@ class WorkerSignals(QObject):
     steam_buffer = Signal(str, str)  # buffer, window_title
     quick_hotkey = Signal(int)  # previous foreground hwnd
     overlay_key = Signal(str, str)  # action, payload from WH_KEYBOARD_LL
+    overlay_hotkey_captured = Signal(int, str)  # vk, normalized mods from key binder
     stop_all_hotkey = Signal()  # global stop-all-mic-audio combo triggered
     speech_state = Signal(bool, str)  # is_speaking, label
     log_entry = Signal(str)
@@ -397,6 +401,9 @@ class KokoroChatOverlay(QDialog):
         self._autohide_timer = QTimer(self)
         self._autohide_timer.setSingleShot(True)
         self._autohide_timer.timeout.connect(self._hide_after_sfx)
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.setInterval(500)
+        self._topmost_timer.timeout.connect(self._pulse_topmost)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -542,7 +549,7 @@ class KokoroChatOverlay(QDialog):
         self.btn_ov_listen.setIcon(self._ic_hp)
         self.btn_ov_listen.setIconSize(QSize(14, 14))
         self.btn_ov_listen.setFixedHeight(32)
-        self.btn_ov_listen.setToolTip("Прослушать итоговый выход KokoroMicro в наушниках")
+        self.btn_ov_listen.setToolTip("Прослушать итоговый выход ZhanulMicro в наушниках")
         self.btn_ov_listen.toggled.connect(self.listen_mic_toggled.emit)
         lb_row.addWidget(self.btn_ov_listen)
 
@@ -924,6 +931,16 @@ class KokoroChatOverlay(QDialog):
         self.status_lbl.setToolTip(label)
         self.status_lbl.setStyleSheet(status_text_style("speaking" if speaking else "ok"))
 
+    def _reassert_topmost(self) -> None:
+        if self.isVisible():
+            show_overlay_no_activate(int(self.winId()), cycle_topmost=True)
+
+    def _pulse_topmost(self) -> None:
+        if self.isVisible():
+            raise_overlay_topmost(int(self.winId()))
+        else:
+            self._topmost_timer.stop()
+
     def popup_centered(self, prev_hwnd: int = 0) -> None:
         self._autohide_timer.stop()
         if prev_hwnd:
@@ -941,18 +958,24 @@ class KokoroChatOverlay(QDialog):
         self._capture_active = True
         self.capture_changed.emit(True)
         self.opened_over_hwnd.emit(int(prev_hwnd or 0))
-        # Show strictly WITHOUT activating so Minecraft / games never lose focus or pause!
+        # Show strictly WITHOUT activating so fullscreen/borderless games never lose focus or pause!
         self.show()
-        show_overlay_no_activate(int(self.winId()))
+        self.raise_()
+        show_overlay_no_activate(int(self.winId()), cycle_topmost=True)
+        QTimer.singleShot(45, self._reassert_topmost)
+        QTimer.singleShot(160, self._reassert_topmost)
+        self._topmost_timer.start(500)
         self.set_status(False, tr("ov_status_capture"))
 
     def dismiss(self) -> None:
         self._autohide_timer.stop()
+        self._topmost_timer.stop()
         self._capture_active = False
         self.capture_changed.emit(False)
         self.hide()
 
     def hideEvent(self, event) -> None:
+        self._topmost_timer.stop()
         if self._capture_active:
             self._capture_active = False
             self.capture_changed.emit(False)
@@ -1180,6 +1203,7 @@ class KokoroMainWindow(QMainWindow):
         self._active_sfx_slots: set[str] = set()
         self._sfx_started_at: float = 0.0
         self._downloading_model: bool = False
+        self._capturing_overlay_hotkey: bool = False
         self._tr_field_labels: list[tuple[QLabel, str]] = []
 
         self.quick_overlay = KokoroChatOverlay()
@@ -1242,6 +1266,9 @@ class KokoroMainWindow(QMainWindow):
         self.watcher.ignore_slash_commands = self.config.ignore_slash_commands
         self.watcher.set_stop_hotkey(
             self.config.stop_hotkey_mod, self.config.stop_hotkey_digit
+        )
+        self.watcher.set_overlay_hotkey(
+            self.config.overlay_hotkey_vk, self.config.overlay_hotkey_mods
         )
         self.watcher.start()
 
@@ -1521,7 +1548,9 @@ class KokoroMainWindow(QMainWindow):
         self.btn_app_menu.setAccessibleName("Меню приложения")
         self._app_menu = QMenu(self)
 
-        act_menu_overlay = self._app_menu.addAction(tr("menu_open_overlay"))
+        act_menu_overlay = self._app_menu.addAction(
+            tr("menu_open_overlay", hotkey=self._overlay_hotkey_text())
+        )
         act_menu_overlay.triggered.connect(lambda: self.quick_overlay.popup_centered(0))
         self.act_menu_overlay = act_menu_overlay
 
@@ -1626,15 +1655,38 @@ class KokoroMainWindow(QMainWindow):
 
         ov_row = QHBoxLayout()
         ov_row.setContentsMargins(0, 0, 0, 0)
-        ov_row.setSpacing(12)
-        self.chk_tilde = QCheckBox("Оверлей поверх игр по клавише ` (ё)")
+        ov_row.setSpacing(8)
+        self.chk_tilde = QCheckBox(tr("chk_overlay_enable"))
         self.chk_tilde.setChecked(self.config.tilde_overlay_enabled)
         self.chk_tilde.toggled.connect(self._on_settings_changed)
-        ov_row.addWidget(self.chk_tilde, 1)
+        ov_row.addWidget(self.chk_tilde)
 
-        self.btn_open_overlay = QPushButton("Открыть оверлей")
+        self.btn_overlay_hotkey = QPushButton(self._overlay_hotkey_text())
+        self.btn_overlay_hotkey.setObjectName("hotkeyBindBtn")
+        self.btn_overlay_hotkey.setMinimumHeight(30)
+        self.btn_overlay_hotkey.setMinimumWidth(92)
+        self.btn_overlay_hotkey.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_overlay_hotkey.setToolTip(tr("tip_bind_overlay_hotkey"))
+        self.btn_overlay_hotkey.clicked.connect(self._on_toggle_overlay_hotkey_capture)
+        ov_row.addWidget(self.btn_overlay_hotkey)
+
+        self.btn_reset_overlay_hotkey = QPushButton()
+        self.btn_reset_overlay_hotkey.setObjectName("iconBtn")
+        self.btn_reset_overlay_hotkey.setFixedSize(30, 30)
+        self.btn_reset_overlay_hotkey.setIcon(self._ui_icons["refresh"])
+        self.btn_reset_overlay_hotkey.setIconSize(QSize(13, 13))
+        self.btn_reset_overlay_hotkey.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_overlay_hotkey.setToolTip(tr("tip_reset_overlay_hotkey"))
+        self.btn_reset_overlay_hotkey.clicked.connect(self._on_reset_overlay_hotkey)
+        ov_row.addWidget(self.btn_reset_overlay_hotkey)
+
+        ov_row.addStretch(1)
+
+        self.btn_open_overlay = QPushButton(tr("btn_open_overlay"))
         self.btn_open_overlay.setMinimumHeight(30)
-        self.btn_open_overlay.setToolTip("Открыть плавающее окно ввода и саундпада поверх игр (`)")
+        self.btn_open_overlay.setToolTip(
+            tr("menu_open_overlay", hotkey=self._overlay_hotkey_text())
+        )
         self.btn_open_overlay.clicked.connect(lambda: self.quick_overlay.popup_centered(0))
         ov_row.addWidget(self.btn_open_overlay)
         ctrl_layout.addLayout(ov_row)
@@ -1749,7 +1801,7 @@ class KokoroMainWindow(QMainWindow):
             tr("card_sfx"), tr("card_sfx_meta")
         )
 
-        self.sfx_hint_lbl = QLabel(tr("sfx_hint"))
+        self.sfx_hint_lbl = QLabel(tr("sfx_hint", hotkey=self._overlay_hotkey_text()))
         self.sfx_hint_lbl.setObjectName("sectionMeta")
         self.sfx_hint_lbl.setWordWrap(True)
         top_layout.addWidget(self.sfx_hint_lbl)
@@ -1972,6 +2024,8 @@ class KokoroMainWindow(QMainWindow):
         self.btn_rescan_models = QPushButton("")
         self.btn_rescan_models.setObjectName("iconBtn")
         self.btn_rescan_models.setIcon(self._ui_icons["refresh"])
+        if hasattr(self, "btn_reset_overlay_hotkey"):
+            self.btn_reset_overlay_hotkey.setIcon(self._ui_icons["refresh"])
         self.btn_rescan_models.setIconSize(QSize(15, 15))
         self.btn_rescan_models.setFixedSize(30, 30)
         self.btn_rescan_models.setAccessibleName("Обновить список моделей и голосов")
@@ -2715,7 +2769,7 @@ class KokoroMainWindow(QMainWindow):
         self.wp_card_opacity_val_label.setMinimumWidth(52)
         wp_grid.addWidget(self.wp_card_opacity_val_label, 3, 2)
 
-        self.chk_wp_overlay = QCheckBox("Показывать картинку также в игровом оверлее (`)")
+        self.chk_wp_overlay = QCheckBox(tr("chk_wp_overlay", hotkey=self._overlay_hotkey_text()))
         self.chk_wp_overlay.setChecked(bool(self.config.bg_image_in_overlay))
         self.chk_wp_overlay.toggled.connect(self._on_appearance_control_changed)
         wp_grid.addWidget(self.chk_wp_overlay, 4, 0, 1, 3)
@@ -2772,9 +2826,9 @@ class KokoroMainWindow(QMainWindow):
         lbl_rad.setBuddy(self.ui_radius_combo)
         ug.addWidget(self.ui_radius_combo, 1, 1, 1, 2)
 
-        lbl_ovop = QLabel(tr("lbl_ov_opacity"))
+        lbl_ovop = QLabel(tr("lbl_ov_opacity", hotkey=self._overlay_hotkey_text()))
         lbl_ovop.setObjectName("fieldLabel")
-        self._tr_field_labels.append((lbl_ovop, "lbl_ov_opacity"))
+        self.lbl_ov_opacity = lbl_ovop
         ug.addWidget(lbl_ovop, 2, 0)
         self.ov_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.ov_opacity_slider.setRange(65, 100)
@@ -2847,7 +2901,7 @@ class KokoroMainWindow(QMainWindow):
             )
             self.btn_hide_tray.setText(tr("btn_to_tray"))
             self.btn_app_menu.setText(tr("btn_menu"))
-            self.act_menu_overlay.setText(tr("menu_open_overlay"))
+            self.act_menu_overlay.setText(tr("menu_open_overlay", hotkey=self._overlay_hotkey_text()))
             self.act_menu_steam.setText(tr("menu_steam_chat"))
             self.act_menu_stop_all.setText(tr("menu_stop_all"))
             self.act_menu_theme.setText(tr("menu_appearance"))
@@ -2864,7 +2918,7 @@ class KokoroMainWindow(QMainWindow):
             self.btn_add_phrase.setText(tr("btn_add"))
             _set_card(self.ctrl_card, "card_steam")
             self.chk_steam.setText(tr("chk_steam"))
-            self.chk_tilde.setText(tr("chk_tilde"))
+            self.chk_tilde.setText(tr("chk_overlay_enable"))
             self.btn_open_overlay.setText(tr("btn_open_overlay"))
             self.btn_reading_rules.setText(
                 tr("rules_open") if self.btn_reading_rules.isChecked() else tr("rules_closed")
@@ -2879,7 +2933,7 @@ class KokoroMainWindow(QMainWindow):
 
             # Soundboard tab
             _set_card(self.sfx_top_card, "card_sfx", "card_sfx_meta")
-            self.sfx_hint_lbl.setText(tr("sfx_hint"))
+            self.sfx_hint_lbl.setText(tr("sfx_hint", hotkey=self._overlay_hotkey_text()))
             self.chk_sfx_overlap.setText(tr("chk_sfx_overlap"))
             self.btn_stop_sfx.setText(tr("btn_reset_mic"))
             _set_card(self.sfx_slots_card, "card_sfx_slots")
@@ -2941,7 +2995,7 @@ class KokoroMainWindow(QMainWindow):
             if not self._root_widget.has_wallpaper:
                 self._wallpaper_name_lbl.setText(tr("wp_none"))
                 self._wallpaper_thumb_lbl.setText(tr("wp_none_short"))
-            self.chk_wp_overlay.setText(tr("chk_wp_overlay"))
+            self.chk_wp_overlay.setText(tr("chk_wp_overlay", hotkey=self._overlay_hotkey_text()))
             _set_card(self.ui_card, "card_ui_ov")
             self.btn_reset_appearance.setText(tr("btn_reset_appearance"))
 
@@ -2981,9 +3035,11 @@ class KokoroMainWindow(QMainWindow):
                 self._refresh_models_ui()
             if hasattr(self, "act_tray_toggle_win"):
                 self.act_tray_toggle_win.setText(tr("tray_toggle_win"))
-                self.act_tray_quick.setText(tr("tray_open_overlay"))
+                self.act_tray_quick.setText(
+                    tr("tray_open_overlay", hotkey=self._overlay_hotkey_text())
+                )
                 self.act_tray_steam.setText(tr("chk_steam"))
-                self.act_tray_tilde.setText(tr("chk_tilde"))
+                self.act_tray_tilde.setText(tr("chk_tilde", hotkey=self._overlay_hotkey_text()))
                 self.act_tray_bg.setText(tr("tray_toggle_bg"))
                 self.act_tray_stop.setText(tr("tray_stop_speech"))
                 self.tray_voice_menu.setTitle(tr("tray_voice"))
@@ -3031,7 +3087,8 @@ class KokoroMainWindow(QMainWindow):
                     self.config.quick_phrases = target_phrases
                     self._rebuild_phrases_grid()
 
-            # Overlay language sync
+            # Overlay language & hotkey label sync
+            self._sync_overlay_hotkey_ui()
             self.quick_overlay.apply_language(
                 self.config.stop_hotkey_mod, self.config.stop_hotkey_digit
             )
@@ -3206,6 +3263,8 @@ class KokoroMainWindow(QMainWindow):
             self.btn_delete_all_clones.setIcon(self._ui_icons["trash"])
         self.btn_models_dir.setIcon(self._ui_icons["folder"])
         self.btn_rescan_models.setIcon(self._ui_icons["refresh"])
+        if hasattr(self, "btn_reset_overlay_hotkey"):
+            self.btn_reset_overlay_hotkey.setIcon(self._ui_icons["refresh"])
         self.btn_test_voice.setIcon(self._ui_icons["play"])
         self.btn_play_bg.setIcon(self._ui_icons["play"])
         self.btn_stop_bg.setIcon(self._ui_icons["stop"])
@@ -3418,7 +3477,9 @@ class KokoroMainWindow(QMainWindow):
         self.act_tray_toggle_win.triggered.connect(self._toggle_window_visibility)
         menu.addAction(self.act_tray_toggle_win)
 
-        self.act_tray_quick = QAction(tr("tray_open_overlay"), self)
+        self.act_tray_quick = QAction(
+            tr("tray_open_overlay", hotkey=self._overlay_hotkey_text()), self
+        )
         self.act_tray_quick.triggered.connect(lambda: self.quick_overlay.popup_centered(0))
         menu.addAction(self.act_tray_quick)
 
@@ -3430,7 +3491,9 @@ class KokoroMainWindow(QMainWindow):
         self.act_tray_steam.toggled.connect(self._on_tray_steam_toggled)
         menu.addAction(self.act_tray_steam)
 
-        self.act_tray_tilde = QAction(tr("chk_tilde"), self)
+        self.act_tray_tilde = QAction(
+            tr("chk_tilde", hotkey=self._overlay_hotkey_text()), self
+        )
         self.act_tray_tilde.setCheckable(True)
         self.act_tray_tilde.setChecked(self.config.tilde_overlay_enabled)
         self.act_tray_tilde.toggled.connect(lambda on: self.chk_tilde.setChecked(on))
@@ -3464,6 +3527,7 @@ class KokoroMainWindow(QMainWindow):
         self.signals.steam_buffer.connect(self._on_steam_buffer)
         self.signals.quick_hotkey.connect(self.quick_overlay.popup_centered)
         self.signals.overlay_key.connect(self.quick_overlay.handle_hook_key)
+        self.signals.overlay_hotkey_captured.connect(self._on_overlay_hotkey_captured)
         self.signals.stop_all_hotkey.connect(self._stop_all_mic_audio)
         self.signals.speech_state.connect(self._on_speech_state)
         self.signals.model_missing_prompt.connect(self._on_model_missing_prompt)
@@ -4957,6 +5021,7 @@ class KokoroMainWindow(QMainWindow):
             self.watcher.enabled = self.config.steam_watcher_enabled
             self.watcher.tilde_overlay_enabled = self.config.tilde_overlay_enabled
             self.watcher.ignore_slash_commands = self.config.ignore_slash_commands
+        self._sync_overlay_hotkey_ui()
 
         if hasattr(self, "act_tray_steam"):
             self.act_tray_steam.blockSignals(True)
@@ -5520,12 +5585,108 @@ class KokoroMainWindow(QMainWindow):
             border_hex=self._theme_tokens.border_default,
         )
 
+    def _overlay_hotkey_text(self) -> str:
+        return format_hotkey_label(
+            self.config.overlay_hotkey_vk,
+            self.config.overlay_hotkey_mods,
+            get_language(),
+        )
+
+    def _sync_overlay_hotkey_ui(self) -> None:
+        hk = self._overlay_hotkey_text()
+        is_default = (
+            int(self.config.overlay_hotkey_vk) == VK_OEM_3
+            and not (self.config.overlay_hotkey_mods or "").strip()
+        )
+        enabled = bool(self.config.tilde_overlay_enabled)
+        if hasattr(self, "chk_tilde"):
+            self.chk_tilde.setText(tr("chk_overlay_enable"))
+        if hasattr(self, "btn_overlay_hotkey"):
+            rec = bool(self._capturing_overlay_hotkey)
+            self.btn_overlay_hotkey.setText(tr("btn_press_key") if rec else hk)
+            self.btn_overlay_hotkey.setToolTip(tr("tip_bind_overlay_hotkey"))
+            self.btn_overlay_hotkey.setEnabled(enabled or rec)
+            if self.btn_overlay_hotkey.property("recording") != rec:
+                self.btn_overlay_hotkey.setProperty("recording", rec)
+                st = self.btn_overlay_hotkey.style()
+                if st is not None:
+                    st.unpolish(self.btn_overlay_hotkey)
+                    st.polish(self.btn_overlay_hotkey)
+        if hasattr(self, "btn_reset_overlay_hotkey"):
+            self.btn_reset_overlay_hotkey.setToolTip(tr("tip_reset_overlay_hotkey"))
+            self.btn_reset_overlay_hotkey.setEnabled(enabled and not is_default)
+        if hasattr(self, "btn_open_overlay"):
+            self.btn_open_overlay.setToolTip(tr("menu_open_overlay", hotkey=hk))
+        if hasattr(self, "act_menu_overlay"):
+            self.act_menu_overlay.setText(tr("menu_open_overlay", hotkey=hk))
+        if hasattr(self, "act_tray_quick"):
+            self.act_tray_quick.setText(tr("tray_open_overlay", hotkey=hk))
+        if hasattr(self, "act_tray_tilde"):
+            self.act_tray_tilde.setText(tr("chk_tilde", hotkey=hk))
+        if hasattr(self, "sfx_hint_lbl"):
+            self.sfx_hint_lbl.setText(tr("sfx_hint", hotkey=hk))
+        if hasattr(self, "chk_wp_overlay"):
+            self.chk_wp_overlay.setText(tr("chk_wp_overlay", hotkey=hk))
+        if hasattr(self, "lbl_ov_opacity"):
+            txt = tr("lbl_ov_opacity", hotkey=hk)
+            if self.lbl_ov_opacity.buddy() is not None:
+                txt = txt.replace("&", "&&")
+            self.lbl_ov_opacity.setText(txt)
+
+    @Slot()
+    def _on_toggle_overlay_hotkey_capture(self) -> None:
+        if self._capturing_overlay_hotkey:
+            self._cancel_overlay_hotkey_capture()
+            return
+        if not self.chk_tilde.isChecked():
+            self.chk_tilde.setChecked(True)
+        self._capturing_overlay_hotkey = True
+        if hasattr(self, "watcher"):
+            self.watcher.start_key_capture(
+                lambda vk, mods: self.signals.overlay_hotkey_captured.emit(int(vk), str(mods))
+            )
+        self._sync_overlay_hotkey_ui()
+
+    def _cancel_overlay_hotkey_capture(self) -> None:
+        if not self._capturing_overlay_hotkey:
+            return
+        self._capturing_overlay_hotkey = False
+        if hasattr(self, "watcher"):
+            self.watcher.cancel_key_capture()
+        self._sync_overlay_hotkey_ui()
+
+    @Slot(int, str)
+    def _on_overlay_hotkey_captured(self, vk: int, mods: str) -> None:
+        self._capturing_overlay_hotkey = False
+        if vk > 0:
+            self.config.overlay_hotkey_vk = int(vk)
+            self.config.overlay_hotkey_mods = str(mods or "")
+            if hasattr(self, "watcher"):
+                self.watcher.set_overlay_hotkey(
+                    self.config.overlay_hotkey_vk, self.config.overlay_hotkey_mods
+                )
+            self._save_timer.start()
+        self._sync_overlay_hotkey_ui()
+
+    @Slot()
+    def _on_reset_overlay_hotkey(self) -> None:
+        self._cancel_overlay_hotkey_capture()
+        self.config.overlay_hotkey_vk = VK_OEM_3
+        self.config.overlay_hotkey_mods = ""
+        if hasattr(self, "watcher"):
+            self.watcher.set_overlay_hotkey(VK_OEM_3, "")
+        self._sync_overlay_hotkey_ui()
+        self._save_timer.start()
+
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if hasattr(self, "title_bar") and event.type() == event.Type.WindowStateChange:
             self.title_bar.sync_maximize_icon()
+        if event.type() == event.Type.WindowDeactivate:
+            self._cancel_overlay_hotkey_capture()
 
     def closeEvent(self, event) -> None:
+        self._cancel_overlay_hotkey_capture()
         if not self._force_quit and self.tray.isVisible():
             event.ignore()
             self.hide()
@@ -5630,10 +5791,6 @@ def main() -> None:
         src_mtime = src_png.stat().st_mtime if src_png.is_file() else 0.0
         if not ICON_PATH.exists() or src_mtime > ICON_PATH.stat().st_mtime:
             save_windows_ico(ICON_PATH)
-        if not getattr(sys, "frozen", False) and (
-            not LEGACY_ICON_PATH.exists() or src_mtime > LEGACY_ICON_PATH.stat().st_mtime
-        ):
-            save_windows_ico(LEGACY_ICON_PATH)
     except Exception:
         pass
 
