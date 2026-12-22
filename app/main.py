@@ -146,7 +146,7 @@ from app.ui_widgets import (
     enable_crisp_windows_fontengine,
     style_dialog_chrome,
 )
-from app.voice_fx import apply_voice_fx
+from app.voice_fx import StreamingVoiceFx, apply_voice_fx
 from app.wallpaper import WallpaperWidget, render_wallpaper_pixmap
 
 SINGLE_INSTANCE_KEY = "ZhanulVoice_SingleInstance_v1"
@@ -5364,33 +5364,44 @@ class KokoroMainWindow(QMainWindow):
                 self._playback_queue.put((gen, text, source, chunk_q))
 
                 need_fx = abs(pitch) >= 0.05 or abs(brightness) >= 0.1
+                need_speed_fx = abs(speed - 1.0) >= 0.04
                 eng_provider = getattr(eng, "active_provider", "CPU")
 
                 with self.cpu_scheduler.inference_guard(provider=eng_provider):
-                    if need_fx and eng is self.pocket_engine:
-                        parts = []
+                    if eng is self.pocket_engine and (need_fx or need_speed_fx):
+                        # Stream PocketTTS at speed=1.0 and run one fused vectorized StreamingVoiceFx
+                        # pass (eliminates full-sentence buffering AND double phase-vocoder cost!).
+                        fx_pipe: Optional[StreamingVoiceFx] = None
                         sr_out = 24000
                         for wav, sr in eng.synthesize_stream(
                             text,
                             voice=voice,
-                            speed=speed,
+                            speed=1.0,
                             ignore_urls=ignore_urls,
                             expand_slang=expand_slang,
                             temperature=temperature,
                         ):
                             if self._is_cancelled(gen):
                                 break
-                            if wav.size > 0:
-                                parts.append(wav)
+                            if wav.size == 0:
+                                continue
+                            if fx_pipe is None or sr != sr_out:
                                 sr_out = sr
-                        if parts and not self._is_cancelled(gen):
-                            full = apply_voice_fx(
-                                np.concatenate(parts),
-                                sr_out,
-                                pitch_semitones=pitch,
-                                brightness=brightness,
-                            )
-                            chunk_q.put((full, sr_out))
+                                fx_pipe = StreamingVoiceFx(
+                                    sr_out,
+                                    speed=speed,
+                                    pitch_semitones=pitch,
+                                    brightness=brightness,
+                                )
+                            for out_pkt in fx_pipe.push(wav):
+                                if self._is_cancelled(gen):
+                                    break
+                                chunk_q.put((out_pkt, sr_out))
+                        if fx_pipe is not None and not self._is_cancelled(gen):
+                            for out_pkt in fx_pipe.flush():
+                                if self._is_cancelled(gen):
+                                    break
+                                chunk_q.put((out_pkt, sr_out))
                     else:
                         for wav, sr in eng.synthesize_stream(
                             text,

@@ -59,7 +59,7 @@ ZhanulVoice/
 | `tts_engine.py` | 964 | `KokoroRuEngine` — Kokoro-RU 82M ONNX engine with multi-voice mixing |
 | `piper_engine.py` | 219 | `PiperOnnxEngine` — lightweight CPU-first Piper ONNX engine |
 | `qwen_engine.py` | 271 | `Qwen3TtsEngine` — Qwen3-TTS 0.6B / 1.7B voice cloning engine |
-| `ruaccent_shared.py` | 146 | `_TokenTypeIdsShim` — shared lazy RUAccent Russian stress resolver |
+| `ruaccent_shared.py` | 146 | `_TokenTypeIdsShim` — shared lazy RUAccent Russian stress resolver (polite CPU ORT: `intra=2`, `inter=1`, `allow_spinning=0`, `arena=False`) |
 | `model_downloader.py` | 209 | `ModelSpec` — official HuggingFace catalog and downloader into `VoiceModels/` |
 | `runtime_setup.py` | 341 | NVIDIA GPU detector and on-demand CUDA runtime downloader |
 
@@ -69,7 +69,7 @@ ZhanulVoice/
 | :--- | ---: | :--- |
 | `audio_router.py` | 1219 | `AudioRouter`, `AudioDeviceInfo`, `_ContinuousResampler` — 4-channel WASAPI/PortAudio mixer (TTS, soundboard, background beat, app loopback), auto-ducking, mic isolation, FFT analyzer |
 | `app_loopback.py` | 646 | `ProcessLoopbackCapturer`, `CapturableWindow` — native Windows 10/11 per-window WASAPI Process Loopback COM capture |
-| `voice_fx.py` | 148 | Real-time pitch, timbre, gain, normalization, and soft-clipping DSP |
+| `voice_fx.py` | 148 | Real-time vectorized fused speed+pitch+timbre DSP (`apply_voice_fx` & `StreamingVoiceFx`), normalization, and NaN/Inf sanitization |
 
 ### OS Integration, Hotkeys & CPU Scheduling
 
@@ -113,6 +113,7 @@ Text / Steam Chat / Quick Phrase
 
 - Continuously samples per-core CPU utilization (EMA-smoothed) and detects active games.
 - Avoids Core 0 and heavily loaded game threads; prefers Intel E-cores on hybrid CPUs or cool logical cores on symmetric CPUs.
+- Under heavy all-core DX12 saturation (`sel_avg >= 40%` or `avg_load >= 45%`) or active game detection, widens compute affinity to the game-safe non-Core-0/1 pool (`work_pool_mask`) and uses `NORMAL` priority when saturated in `auto` mode (`BELOW_NORMAL` in `eco`), with a 350 ms EMA min-sample guard and `_in_inference` protection against mid-synthesis re-pinning.
 - Maintains a **protected thread registry** (`register_protected_current_thread()`): audio callbacks and the global `WH_KEYBOARD_LL` hook thread are never demoted below normal priority.
 
 ### D. No-Focus In-Game Overlay (`steam_watcher.py` + `main.py`)

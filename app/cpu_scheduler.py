@@ -120,6 +120,8 @@ class CpuAllocation:
     active_game_name: str = ""
     per_core_loads: List[float] = field(default_factory=list)
     timestamp: float = field(default_factory=time.monotonic)
+    work_pool_mask: int = 0
+    worker_priority: int = _THREAD_PRIORITY_BELOW_NORMAL
 
 
 def detect_cpu_topology() -> CpuTopology:
@@ -354,6 +356,8 @@ class SmartCpuScheduler:
         self._stop_evt = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
         self._last_torch_threads: int = 0
+        self._in_inference: int = 0
+        self._last_sample_ts: float = 0.0
         self._full_mask: int = (1 << self.topology.logical_count) - 1
 
         # Protect the creator thread (typically Main Qt UI thread) automatically
@@ -431,9 +435,13 @@ class SmartCpuScheduler:
                 self.sample_now()
                 with self._lock:
                     cur = self._last_alloc
-                if cur is not None and (cur.affinity_mask != prev_mask or cur.num_threads != prev_threads):
-                    # Live migration: as soon as a game launches or load shifts, move compute pools
-                    # onto the newly free cores immediately (without touching UI / WASAPI audio!)
+                    in_inf = self._in_inference > 0
+                if (
+                    not in_inf
+                    and cur is not None
+                    and (cur.affinity_mask != prev_mask or cur.num_threads != prev_threads)
+                ):
+                    # Live migration only when idle: never clobber torch threads or affinity mid-synthesis!
                     self._apply_torch_threads(cur.num_threads)
                     self._apply_compute_affinity(cur)
             # Poll every 1.5s while active on CPU; sleep lightly when idle on GPU
@@ -443,13 +451,21 @@ class SmartCpuScheduler:
     def sample_now(self) -> List[float]:
         """Take one non-blocking per-core CPU sample and update smoothed EMA loads."""
         try:
+            now = time.monotonic()
+            game_name = _detect_foreground_heavy_app(self._own_pid)
+            if self._has_sample and (now - self._last_sample_ts) < 0.35:
+                # Avoid bogus near-0% spikes from sub-350ms psutil delta windows
+                with self._lock:
+                    self._active_game = game_name
+                    self._last_alloc = self._compute_allocation_locked()
+                return list(self._ema_loads)
             raw = psutil.cpu_percent(interval=None, percpu=True)
             if not raw:
                 return list(self._ema_loads)
             n = self.topology.logical_count
             samples = [float(raw[i]) if i < len(raw) else 0.0 for i in range(n)]
-            game_name = _detect_foreground_heavy_app(self._own_pid)
             with self._lock:
+                self._last_sample_ts = now
                 if not self._has_sample:
                     self._ema_loads = samples
                     self._has_sample = True
@@ -486,6 +502,8 @@ class SmartCpuScheduler:
                 using_ecores=False,
                 active_game_name=game_name,
                 per_core_loads=loads,
+                work_pool_mask=self._full_mask,
+                worker_priority=_THREAD_PRIORITY_NORMAL,
             )
 
         # Score each physical core: lower score = better / freer for TTS
@@ -581,6 +599,35 @@ class SmartCpuScheduler:
         if mask == 0:
             mask = self._full_mask
 
+        # Under heavy all-core saturation (e.g. Witcher 3 DX12), hard-pinning BELOW_NORMAL workers
+        # to 1-2 busy logical CPUs starves synthesis (6-8s TTFA). Expose a wider game-safe pool
+        # excluding Core 0 (and Core 1 on >=6-core CPUs) so Windows schedules the 2 capped workers
+        # on whichever non-render slot is open without hurting game frame times!
+        saturated = (sel_avg >= 40.0) or (avg_load >= 45.0)
+        if using_ecores:
+            work_pool_mask = mask
+            worker_priority = (
+                _THREAD_PRIORITY_NORMAL
+                if (mode == "auto" and saturated)
+                else _THREAD_PRIORITY_BELOW_NORMAL
+            )
+        elif saturated or bool(game_name):
+            min_phys = 2 if topo.physical_count >= 6 else (1 if topo.physical_count >= 3 else 0)
+            pool = 0
+            for phys_idx, lcpus in enumerate(topo.physical_groups):
+                if phys_idx >= min_phys:
+                    for c in lcpus:
+                        pool |= 1 << c
+            work_pool_mask = pool if pool else self._full_mask
+            worker_priority = (
+                _THREAD_PRIORITY_NORMAL
+                if (mode == "auto" and saturated)
+                else _THREAD_PRIORITY_BELOW_NORMAL
+            )
+        else:
+            work_pool_mask = mask
+            worker_priority = _THREAD_PRIORITY_BELOW_NORMAL
+
         return CpuAllocation(
             mode=mode,
             logical_cores=selected_logical,
@@ -592,6 +639,8 @@ class SmartCpuScheduler:
             using_ecores=using_ecores,
             active_game_name=game_name,
             per_core_loads=loads,
+            work_pool_mask=work_pool_mask,
+            worker_priority=worker_priority,
         )
 
     def get_allocation(self, *, refresh: bool = False) -> CpuAllocation:
@@ -671,19 +720,21 @@ class SmartCpuScheduler:
             return False
 
     def _apply_compute_affinity(self, alloc: CpuAllocation) -> None:
-        """Pin current synthesis worker + native compute pool threads to selected free cores."""
+        """Pin current synthesis worker + native compute pool threads to the active game-safe pool."""
         if os.name != "nt":
             return
         with self._lock:
             protected = set(self._protected_tids)
+        eff_mask = alloc.work_pool_mask or alloc.affinity_mask
+        eff_prio = alloc.worker_priority
 
         # Always pin the active synthesis thread itself
         try:
             cur_tid = threading.get_native_id()
             _set_thread_affinity_and_priority(
                 cur_tid,
-                alloc.affinity_mask,
-                _THREAD_PRIORITY_BELOW_NORMAL,
+                eff_mask,
+                eff_prio,
                 skip_high_priority=False,
             )
         except Exception:
@@ -695,8 +746,8 @@ class SmartCpuScheduler:
                 continue
             _set_thread_affinity_and_priority(
                 tid,
-                alloc.affinity_mask,
-                _THREAD_PRIORITY_BELOW_NORMAL,
+                eff_mask,
+                eff_prio,
                 skip_high_priority=True,
             )
 
@@ -742,13 +793,17 @@ class SmartCpuScheduler:
                 self._ensure_monitor_running()
 
         alloc = self.get_allocation(refresh=True)
+        with self._lock:
+            self._in_inference += 1
         self._apply_torch_threads(alloc.num_threads)
         self._apply_compute_affinity(alloc)
         try:
             yield alloc
         finally:
+            with self._lock:
+                self._in_inference = max(0, self._in_inference - 1)
             # Re-pin any newly spawned OpenMP/ORT worker threads created during this first inference
-            # so subsequent chunks stay cleanly isolated on the free cores too.
+            # so subsequent chunks stay cleanly isolated on the game-safe pool too.
             if self._mode != "off":
                 self._apply_compute_affinity(alloc)
 

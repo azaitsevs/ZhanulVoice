@@ -52,6 +52,37 @@ def get_shared_ruaccent():
         if _ACCENT is not None:
             return _ACCENT
 
+        import onnxruntime as ort
+        import sys
+
+        orig_ort_session = ort.InferenceSession
+
+        def _polite_ort_session(path_or_bytes, sess_options=None, providers=None, **kwargs):
+            opts = sess_options if sess_options is not None else ort.SessionOptions()
+            opts.intra_op_num_threads = 2
+            opts.inter_op_num_threads = 1
+            opts.enable_cpu_mem_arena = False
+            for cfg_key, cfg_val in (
+                ("session.intra_op.allow_spinning", "0"),
+                ("session.inter_op.allow_spinning", "0"),
+            ):
+                try:
+                    opts.add_session_config_entry(cfg_key, cfg_val)
+                except Exception:
+                    pass
+            return orig_ort_session(
+                path_or_bytes, sess_options=opts, providers=providers, **kwargs
+            )
+
+        # Patch onnxruntime.InferenceSession BEFORE importing ruaccent submodules,
+        # plus any already-imported ruaccent.* module that captured it by value.
+        patched_mods = []
+        ort.InferenceSession = _polite_ort_session
+        for mod_name, mod_obj in list(sys.modules.items()):
+            if mod_name.startswith("ruaccent.") and getattr(mod_obj, "InferenceSession", None) is orig_ort_session:
+                mod_obj.InferenceSession = _polite_ort_session
+                patched_mods.append(mod_obj)
+
         import ruaccent as ruaccent_pkg
         from ruaccent import RUAccent
 
@@ -87,6 +118,9 @@ def get_shared_ruaccent():
                 tiny_mode=True,
             )
         finally:
+            ort.InferenceSession = orig_ort_session
+            for mod_obj in patched_mods:
+                mod_obj.InferenceSession = orig_ort_session
             if prev_const is not None:
                 try:
                     from huggingface_hub import constants as hf_constants

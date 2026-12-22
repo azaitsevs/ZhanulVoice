@@ -731,18 +731,30 @@ class PocketFastRunner:
 
         sched = get_cpu_scheduler()
         alloc = sched.get_allocation(refresh=False)
+        saturated = alloc.selected_avg_load_pct >= 40.0 or alloc.avg_load_pct >= 45.0
         is_split = sched.is_active and (
-            bool(alloc.active_game_name) or alloc.mode == "eco" or alloc.num_threads <= 2
+            bool(alloc.active_game_name)
+            or alloc.mode == "eco"
+            or alloc.num_threads <= 2
+            or saturated
         )
+        worker_prio = alloc.worker_priority
+        pool_mask = alloc.work_pool_mask or alloc.affinity_mask
 
-        single_core = is_split and len(alloc.logical_cores) < 2
+        single_core = is_split and len(alloc.logical_cores) < 2 and not saturated
         if is_split:
             sched.set_torch_threads_override(1)
-            gen_mask = (1 << alloc.logical_cores[0]) if len(alloc.logical_cores) >= 2 else None
-            dec_mask = (1 << alloc.logical_cores[1]) if len(alloc.logical_cores) >= 2 else None
+            if saturated or bool(alloc.active_game_name) or len(alloc.logical_cores) < 2:
+                # Under gaming or all-core load, let Windows schedule the 2 capped threads across
+                # the wide non-Core-0/1 pool instead of hard-pinning them to 1 busy core each.
+                gen_mask = pool_mask if sched.is_active else None
+                dec_mask = pool_mask if sched.is_active else None
+            else:
+                gen_mask = 1 << alloc.logical_cores[0]
+                dec_mask = 1 << alloc.logical_cores[1]
         else:
             sched.set_torch_threads_override(min(3, max(2, alloc.num_threads)))
-            pin_mask = alloc.affinity_mask if sched.is_active else None
+            pin_mask = pool_mask if sched.is_active else None
             gen_mask = pin_mask
             dec_mask = pin_mask
 
@@ -808,7 +820,7 @@ class PocketFastRunner:
 
         def dec_worker() -> None:
             if dec_mask is not None:
-                sched.pin_current_thread(dec_mask)
+                sched.pin_current_thread(dec_mask, priority=worker_prio)
             m_off = 0
             try:
                 with torch.no_grad():
@@ -825,7 +837,7 @@ class PocketFastRunner:
 
         def gen_worker() -> None:
             if gen_mask is not None:
-                sched.pin_current_thread(gen_mask)
+                sched.pin_current_thread(gen_mask, priority=worker_prio)
             try:
                 with torch.no_grad():
                     if _is_cancelled():
