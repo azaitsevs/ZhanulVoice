@@ -6,7 +6,7 @@
 
 #define MyAppName "ZhanulVoice"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.2"
+  #define MyAppVersion "1.2.3"
 #endif
 #define MyAppPublisher "azaitsevs"
 #define MyAppURL "https://github.com/azaitsevs/ZhanulVoice"

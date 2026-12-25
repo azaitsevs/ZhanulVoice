@@ -272,6 +272,19 @@ _user32.GetWindowThreadProcessId.restype = wt.DWORD
 _user32.GetShellWindow.argtypes = []
 _user32.GetShellWindow.restype = wt.HWND
 
+_THREAD_PRIORITY_ABOVE_NORMAL = 1
+_kernel32_prio = None
+if os.name == "nt":
+    try:
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.GetCurrentThread.argtypes = []
+        _k32.GetCurrentThread.restype = wt.HANDLE
+        _k32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
+        _k32.SetThreadPriority.restype = wt.BOOL
+        _kernel32_prio = _k32
+    except Exception:
+        _kernel32_prio = None
+
 _SKIP_TITLES = {
     "program manager",
     "windows input experience",
@@ -520,6 +533,18 @@ class ProcessLoopbackCapturer:
         ready_ev: threading.Event,
         start_err: list[str],
     ) -> None:
+        try:
+            from app.cpu_scheduler import get_cpu_scheduler
+            get_cpu_scheduler().register_protected_current_thread()
+        except Exception:
+            pass
+        if os.name == "nt" and _kernel32_prio is not None:
+            try:
+                _kernel32_prio.SetThreadPriority(
+                    _kernel32_prio.GetCurrentThread(), _THREAD_PRIORITY_ABOVE_NORMAL
+                )
+            except Exception:
+                pass
         comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
         audio_client = None
         capture_client = None

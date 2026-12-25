@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Deque, List, Optional, Tuple
+from typing import Callable, Deque, List, Optional, Tuple
 
 import numpy as np
 import sounddevice as sd
@@ -105,8 +105,42 @@ def _hostapi_priority(api_name: str) -> int:
     return 3
 
 
-def _get_windows_default_speaker_id() -> str:
-    """Fast read of the current Windows default playback endpoint ID (for hot-plug detection)."""
+_THREAD_PRIORITY_LOWEST = -2
+_THREAD_PRIORITY_ABOVE_NORMAL = 1
+_THREAD_PRIORITY_HIGHEST = 2
+
+_kernel32_prio = None
+if os.name == "nt":
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.GetCurrentThread.argtypes = []
+        _k32.GetCurrentThread.restype = wt.HANDLE
+        _k32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
+        _k32.SetThreadPriority.restype = wt.BOOL
+        _kernel32_prio = _k32
+    except Exception:
+        _kernel32_prio = None
+
+
+def _set_current_thread_priority(priority: int) -> bool:
+    """Set Win32 scheduling priority for the current thread (no-op off Windows)."""
+    if os.name != "nt" or _kernel32_prio is None:
+        return False
+    try:
+        return bool(
+            _kernel32_prio.SetThreadPriority(
+                _kernel32_prio.GetCurrentThread(), int(priority)
+            )
+        )
+    except Exception:
+        return False
+
+
+def _get_windows_default_speaker_info() -> Tuple[str, str]:
+    """Read current Windows default playback endpoint (id, friendly_name) under COM_PYCAW_LOCK."""
     with COM_PYCAW_LOCK:
         try:
             import comtypes
@@ -116,12 +150,58 @@ def _get_windows_default_speaker_id() -> str:
             spk = None
             try:
                 spk = AudioUtilities.GetSpeakers()
-                return str(getattr(spk, "id", "") or "")
+                spk_id = str(getattr(spk, "id", "") or "")
+                spk_name = str(getattr(spk, "FriendlyName", "") or "")
+                return spk_id, spk_name
             finally:
                 spk = None
                 comtypes.CoUninitialize()
         except Exception:
-            return ""
+            return "", ""
+
+
+def _get_windows_default_speaker_id() -> str:
+    """Fast read of the current Windows default playback endpoint ID (for hot-plug detection)."""
+    return _get_windows_default_speaker_info()[0]
+
+
+def _open_output_stream(
+    device_idx: int,
+    samplerate: int,
+    channels: int,
+    *,
+    latency: float = 0.06,
+    blocksize: Optional[int] = None,
+) -> sd.OutputStream:
+    """Open a float32 OutputStream with explicit buffering latency and safe PortAudio fallbacks."""
+    blk = int(blocksize) if blocksize is not None else 0
+    try:
+        return sd.OutputStream(
+            samplerate=samplerate,
+            device=device_idx,
+            channels=channels,
+            dtype="float32",
+            blocksize=blk,
+            latency=latency,
+        )
+    except (sd.PortAudioError, ValueError):
+        try:
+            return sd.OutputStream(
+                samplerate=samplerate,
+                device=device_idx,
+                channels=channels,
+                dtype="float32",
+                blocksize=0,
+                latency=latency,
+            )
+        except (sd.PortAudioError, ValueError):
+            return sd.OutputStream(
+                samplerate=samplerate,
+                device=device_idx,
+                channels=channels,
+                dtype="float32",
+                blocksize=0,
+            )
 
 
 def refresh_audio_devices() -> None:
@@ -381,6 +461,12 @@ class AudioRouter:
         self._mixer_running: bool = False
         self._keepalive: bool = False
         self._device_rev: int = 0
+        self._mic_device_rev: int = 0
+        self._mon_device_rev: int = 0
+        self._default_spk_id: str = ""
+        self._default_spk_name: str = ""
+        self._spk_watch_stop = threading.Event()
+        self._spk_watch_thread: Optional[threading.Thread] = None
         self._need_pa_refresh: bool = False
         self._pa_refresh_cbs: List[Callable[[], None]] = []
         self._shutdown: bool = False
@@ -395,7 +481,9 @@ class AudioRouter:
         """Safely schedule PortAudio re-scan & stream reconnect inside _mixer_loop (never crashes live streams)."""
         with self._lock:
             self._need_pa_refresh = True
+            self._mic_device_rev += 1
             self._device_rev += 1
+            self._mon_device_rev += 1
             if on_done is not None:
                 self._pa_refresh_cbs.append(on_done)
             running = self._mixer_running
@@ -425,11 +513,11 @@ class AudioRouter:
         loopback_ducking: bool = True,
     ) -> None:
         with self._lock:
-            if (
-                mic_device_name != self._mic_device_name
-                or monitor_device_name != self._monitor_device_name
-            ):
+            if mic_device_name != self._mic_device_name:
+                self._mic_device_rev += 1
                 self._device_rev += 1
+            if monitor_device_name != self._monitor_device_name:
+                self._mon_device_rev += 1
             self._mic_device_name = mic_device_name
             self._mic_volume = float(mic_volume)
             self._voice_gain_db = float(voice_gain_db)
@@ -615,7 +703,7 @@ class AudioRouter:
             if new_val != self._mic_preview:
                 self._mic_preview = new_val
                 if new_val and not self._monitor_enabled:
-                    self._device_rev += 1
+                    self._mon_device_rev += 1
 
     def set_meter_enabled(self, enabled: bool) -> None:
         """Enable or disable 50 Hz FFT spectrum computation (skip when UI/overlay are hidden)."""
@@ -676,9 +764,12 @@ class AudioRouter:
 
     def shutdown(self) -> None:
         self._shutdown = True
+        self._spk_watch_stop.set()
         self.stop_all()
         if self._mixer_thread and self._mixer_thread.is_alive():
             self._mixer_thread.join(timeout=1.5)
+        if self._spk_watch_thread and self._spk_watch_thread.is_alive():
+            self._spk_watch_thread.join(timeout=0.5)
 
     def push_voice(
         self,
@@ -702,17 +793,18 @@ class AudioRouter:
             buf = np.concatenate([buf, tail])
 
         with self._lock:
-            dev_changed = (
-                mic_device_name != self._mic_device_name
-                or monitor_device_name != self._monitor_device_name
-            )
+            mic_changed = mic_device_name != self._mic_device_name
+            mon_changed = monitor_device_name != self._monitor_device_name
             self._mic_device_name = mic_device_name
             self._mic_volume = float(mic_volume)
             self._monitor_enabled = bool(monitor_enabled)
             self._monitor_device_name = monitor_device_name
             self._monitor_volume = float(monitor_volume)
-            if dev_changed:
+            if mic_changed:
+                self._mic_device_rev += 1
                 self._device_rev += 1
+            if mon_changed:
+                self._mon_device_rev += 1
             self._voice_queue.append((buf, 0, done_ev))
 
         self._ensure_mixer_started()
@@ -743,20 +835,118 @@ class AudioRouter:
 
     # --- Internal real-time mixer loop ---
 
+    def _ensure_spk_watcher_started(self) -> None:
+        with self._lock:
+            if self._shutdown:
+                return
+            t = self._spk_watch_thread
+            if t is not None and t.is_alive():
+                return
+            self._spk_watch_stop.clear()
+            t = threading.Thread(
+                target=self._spk_watch_loop,
+                name="AudioRouterSpkWatch",
+                daemon=True,
+            )
+            self._spk_watch_thread = t
+            t.start()
+
+    def _spk_watch_loop(self) -> None:
+        try:
+            from app.cpu_scheduler import get_cpu_scheduler
+            get_cpu_scheduler().register_protected_current_thread()
+        except Exception:
+            pass
+        _set_current_thread_priority(_THREAD_PRIORITY_LOWEST)
+        while not self._spk_watch_stop.is_set() and not self._shutdown:
+            with self._lock:
+                should_poll = (
+                    self._monitor_enabled or self._mic_preview
+                ) and not self._monitor_device_name
+            if should_poll:
+                spk_id, spk_name = _get_windows_default_speaker_info()
+                if spk_id:
+                    with self._lock:
+                        if not self._default_spk_id:
+                            self._default_spk_id = spk_id
+                            self._default_spk_name = spk_name
+                        elif spk_id != self._default_spk_id:
+                            self._default_spk_id = spk_id
+                            self._default_spk_name = spk_name
+                            self._mon_device_rev += 1
+            self._spk_watch_stop.wait(3.0)
+
     def _ensure_mixer_started(self) -> None:
         with self._lock:
-            if self._mixer_running:
+            if self._shutdown:
                 return
-            self._mixer_running = True
-            self._mixer_thread = threading.Thread(target=self._mixer_loop, daemon=True)
-            self._mixer_thread.start()
+            if not self._mixer_running:
+                self._mixer_running = True
+                self._mixer_thread = threading.Thread(
+                    target=self._mixer_loop,
+                    name="AudioRouterMixer",
+                    daemon=True,
+                )
+                self._mixer_thread.start()
+        self._ensure_spk_watcher_started()
+
+    def _resolve_monitor_device(
+        self,
+        exclude_name: str = "",
+        outputs: Optional[List[AudioDeviceInfo]] = None,
+    ) -> Tuple[Optional[int], int, int]:
+        devs = outputs if outputs is not None else list_output_devices()
+        with self._lock:
+            mon_enabled = self._monitor_enabled or self._mic_preview
+            mon_name = self._monitor_device_name
+            def_spk_name = self._default_spk_name
+        if not mon_enabled:
+            return None, MIXER_SR, 2
+
+        excl = exclude_name.strip().lower()
+
+        def _is_excluded(name: str) -> bool:
+            return bool(excl) and name.strip().lower() == excl
+
+        mon_dev = find_device_by_name(mon_name, devs) if mon_name else None
+        if mon_dev is not None and _is_excluded(mon_dev.name):
+            mon_dev = None
+
+        if mon_dev is None and not mon_name and def_spk_name:
+            cand = find_device_by_name(def_spk_name, devs)
+            if cand is not None and not _is_excluded(cand.name):
+                mon_dev = cand
+
+        mon_idx: Optional[int] = None
+        mon_sr = MIXER_SR
+        mon_ch = 2
+        if mon_dev is None:
+            try:
+                def_idx = sd.default.device[1]
+                if def_idx is not None and def_idx >= 0:
+                    def_info = sd.query_devices(def_idx, "output")
+                    def_name = str(def_info.get("name", "") or "")
+                    cand = find_device_by_name(def_name, devs)
+                    if cand is not None and not _is_excluded(cand.name):
+                        mon_dev = cand
+                    elif cand is None and not _is_excluded(def_name):
+                        mon_idx = int(def_idx)
+                        mon_sr = int(def_info["default_samplerate"]) or MIXER_SR
+                        mon_ch = min(2, max(1, int(def_info["max_output_channels"])))
+            except Exception:
+                mon_dev = None
+
+        if mon_dev is not None and not _is_excluded(mon_dev.name):
+            mon_idx = mon_dev.index
+            mon_sr = int(mon_dev.default_samplerate) or MIXER_SR
+            mon_ch = min(2, max(1, mon_dev.max_output_channels))
+
+        return mon_idx, mon_sr, mon_ch
 
     def _resolve_devices(self) -> Tuple[Optional[int], int, Optional[int], int, int]:
         outputs = list_output_devices()
         with self._lock:
             mic_name = self._mic_device_name
-            mon_enabled = self._monitor_enabled or self._mic_preview
-            mon_name = self._monitor_device_name
 
         mic_dev = find_device_by_name(mic_name, outputs)
         if mic_dev is None:
@@ -765,30 +955,11 @@ class AudioRouter:
 
         mic_idx = mic_dev.index if mic_dev is not None else None
         mic_ch = min(2, max(1, mic_dev.max_output_channels)) if mic_dev is not None else 2
+        exclude_name = mic_dev.name if mic_dev is not None else ""
 
-        mon_idx: Optional[int] = None
-        mon_sr = MIXER_SR
-        mon_ch = 2
-        if mon_enabled:
-            mon_dev = find_device_by_name(mon_name, outputs) if mon_name else None
-            if mon_dev is None:
-                try:
-                    def_idx = sd.default.device[1]
-                    if def_idx is not None and def_idx >= 0:
-                        def_info = sd.query_devices(def_idx, "output")
-                        mon_dev = find_device_by_name(def_info["name"], outputs)
-                        if mon_dev is None and (mic_dev is None or def_info["name"] != mic_dev.name):
-                            mon_idx = int(def_idx)
-                            mon_sr = int(def_info["default_samplerate"]) or MIXER_SR
-                            mon_ch = min(2, max(1, int(def_info["max_output_channels"])))
-                except Exception:
-                    mon_dev = None
-            if mon_dev is not None:
-                if mic_dev is None or mon_dev.name != mic_dev.name:
-                    mon_idx = mon_dev.index
-                    mon_sr = int(mon_dev.default_samplerate) or MIXER_SR
-                    mon_ch = min(2, max(1, mon_dev.max_output_channels))
-
+        mon_idx, mon_sr, mon_ch = self._resolve_monitor_device(
+            exclude_name=exclude_name, outputs=outputs
+        )
         if mic_idx is not None and mon_idx == mic_idx:
             mon_idx = None
 
@@ -895,6 +1066,7 @@ class AudioRouter:
             get_cpu_scheduler().register_protected_current_thread()
         except Exception:
             pass
+        _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
         # Outer reconnect loop supports 24/7 keep-alive on KokoroMicro Input and seamless device changes
         rng = np.random.default_rng()
         dither_len = MIXER_SR  # 48000 samples (1s circular -100 dBFS dither buffer)
@@ -914,35 +1086,38 @@ class AudioRouter:
             if i1 <= i0:
                 i1 = min(i0 + 1, freqs.size)
             band_slices.append((min(i0, freqs.size - 1), min(i1, freqs.size)))
+        no_dev_retries: int = 0
+        mon_closing_threads: List[threading.Thread] = []
         try:
             while not self._shutdown:
                 mic_stream = None
                 mon_queue: Optional["queue.Queue[Optional[np.ndarray]]"] = None
                 mon_thread: Optional[threading.Thread] = None
-
-                mon_failed = False
-
                 mon_stop_ev: Optional[threading.Event] = None
+                mon_state: Optional[dict[str, bool]] = None
+                mon_retry_after: float = 0.0
+                mon_backoff_sec: float = 1.5
+                mon_started_at: float = 0.0
+
+                def _prune_closing_mon() -> None:
+                    mon_closing_threads[:] = [t for t in mon_closing_threads if t.is_alive()]
 
                 def _start_mon(m_idx: int, m_sr: int, m_ch: int):
-                    q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=64)
+                    q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=12)
                     stop_ev = threading.Event()
+                    state: dict[str, bool] = {"failed": False}
 
                     def _mon_writer() -> None:
-                        nonlocal mon_failed
                         try:
                             from app.cpu_scheduler import get_cpu_scheduler
                             get_cpu_scheduler().register_protected_current_thread()
                         except Exception:
                             pass
+                        _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
                         stream = None
                         try:
-                            stream = sd.OutputStream(
-                                samplerate=m_sr,
-                                device=m_idx,
-                                channels=m_ch,
-                                dtype="float32",
-                                blocksize=0,
+                            stream = _open_output_stream(
+                                m_idx, m_sr, m_ch, latency=0.06, blocksize=0
                             )
                             stream.start()
                             while not stop_ev.is_set():
@@ -954,7 +1129,7 @@ class AudioRouter:
                                     break
                                 stream.write(blk)
                         except Exception as exc:
-                            mon_failed = True
+                            state["failed"] = True
                             print(f"[AudioRouter] Monitor stream error: {exc}")
                         finally:
                             if stream is not None:
@@ -964,36 +1139,48 @@ class AudioRouter:
                                 except Exception:
                                     pass
 
-                    t = threading.Thread(target=_mon_writer, daemon=True)
+                    t = threading.Thread(
+                        target=_mon_writer,
+                        name="AudioRouterMonitor",
+                        daemon=True,
+                    )
                     t.start()
-                    return q, t, stop_ev
+                    return q, t, stop_ev, state
 
-                def _stop_mon() -> None:
-                    nonlocal mon_queue, mon_thread, mon_stop_ev
-                    if mon_stop_ev is not None:
-                        mon_stop_ev.set()
-                    if mon_queue is not None:
-                        while not mon_queue.empty():
+                def _stop_mon(wait: bool = False) -> None:
+                    nonlocal mon_queue, mon_thread, mon_stop_ev, mon_state
+                    stop_ev = mon_stop_ev
+                    q = mon_queue
+                    t = mon_thread
+                    if stop_ev is not None:
+                        stop_ev.set()
+                    if q is not None:
+                        while True:
                             try:
-                                mon_queue.get_nowait()
+                                q.get_nowait()
                             except queue.Empty:
                                 break
                         try:
-                            mon_queue.put_nowait(None)
+                            q.put_nowait(None)
                         except Exception:
                             pass
-                    if mon_thread is not None:
-                        mon_thread.join(timeout=1.0)
+                    if t is not None:
+                        if wait:
+                            t.join(timeout=0.8)
+                        elif t.is_alive():
+                            mon_closing_threads.append(t)
                     mon_queue = None
                     mon_thread = None
                     mon_stop_ev = None
+                    mon_state = None
 
                 should_reconnect = False
                 do_pa_refresh = False
                 pa_cbs: List[Callable[[], None]] = []
                 try:
                     with self._lock:
-                        cur_rev = self._device_rev
+                        cur_mic_rev = self._mic_device_rev
+                        cur_mon_rev = self._mon_device_rev
                         keepalive_on = self._keepalive
                         if self._need_pa_refresh:
                             do_pa_refresh = True
@@ -1009,7 +1196,6 @@ class AudioRouter:
                             except Exception:
                                 pass
                         pa_cbs.clear()
-                    last_win_spk = _get_windows_default_speaker_id()
                     mic_idx, mic_ch, mon_idx, mon_sr, mon_ch = self._resolve_devices()
 
                     # Open primary pacing stream (KokoroMicro Input, or fallback to monitor if no virtual mic)
@@ -1017,6 +1203,7 @@ class AudioRouter:
                     primary_idx = mic_idx
                     primary_sr = MIXER_SR
                     primary_ch = mic_ch
+                    primary_dev_name = ""
                     if primary_idx is None:
                         primary_idx = mon_idx
                         primary_sr = mon_sr
@@ -1028,23 +1215,47 @@ class AudioRouter:
 
                     if primary_idx is not None:
                         dev_info = sd.query_devices(primary_idx, "output")
+                        primary_dev_name = str(dev_info.get("name", "") or "")
                         primary_sr = int(dev_info["default_samplerate"]) or MIXER_SR
                         primary_resampler = _ContinuousResampler(MIXER_SR, primary_sr)
-                        mic_stream = sd.OutputStream(
-                            samplerate=primary_sr,
-                            device=primary_idx,
-                            channels=primary_ch,
-                            dtype="float32",
-                            blocksize=0,
+                        primary_blk = max(256, int(round(BLOCK_SIZE * primary_sr / float(MIXER_SR))))
+                        mic_stream = _open_output_stream(
+                            primary_idx,
+                            primary_sr,
+                            primary_ch,
+                            latency=0.06,
+                            blocksize=primary_blk,
                         )
                         mic_stream.start()
+                        no_dev_retries = 0
                     else:
+                        if keepalive_on and not self._shutdown:
+                            no_dev_retries += 1
+                            if no_dev_retries >= 6:
+                                with self._lock:
+                                    if self._active_voice_done is not None:
+                                        self._active_voice_done.set()
+                                        self._active_voice = None
+                                        self._active_voice_pos = 0
+                                        self._active_voice_done = None
+                                    while self._voice_queue:
+                                        _, _, ev = self._voice_queue.popleft()
+                                        ev.set()
+                            if no_dev_retries % 4 == 0:
+                                with self._lock:
+                                    self._need_pa_refresh = True
+                            for _ in range(5):
+                                if self._shutdown:
+                                    break
+                                time.sleep(0.1)
+                            should_reconnect = not self._shutdown
+                            continue
                         break
 
                     idle_blocks = 0
                     mon_idle_blocks = 0
-                    spk_poll_blocks = 0
                     while not self._shutdown:
+                        _prune_closing_mon()
                         with self._lock:
                             v_blk, has_v = self._pull_voice_block()
                             b_blk, has_b = self._pull_bg_block()
@@ -1054,7 +1265,6 @@ class AudioRouter:
                             voice_db = self._voice_gain_db
                             mon_vol = self._monitor_volume
                             mon_on = self._monitor_enabled
-                            mon_name_cfg = self._monitor_device_name
                             bg_vol = self._bg_volume
                             bg_duck = self._bg_ducking
                             sfx_vol = self._sfx_volume
@@ -1063,18 +1273,34 @@ class AudioRouter:
                             mic_preview = self._mic_preview
                             meter_enabled = self._meter_enabled
                             keepalive_on = self._keepalive
-                            if self._device_rev != cur_rev:
+                            if self._mic_device_rev != cur_mic_rev:
+                                should_reconnect = True
+                                break
+                            mon_rev_changed = self._mon_device_rev != cur_mon_rev
+                            latest_mon_rev = self._mon_device_rev
+
+                        # Isolate monitor failures and default-speaker changes from mic_stream
+                        if mon_state is not None and mon_state["failed"]:
+                            if has_virtual_mic:
+                                _stop_mon(wait=False)
+                                mon_retry_after = time.monotonic() + mon_backoff_sec
+                                mon_backoff_sec = min(8.0, mon_backoff_sec * 1.8)
+                            else:
                                 should_reconnect = True
                                 break
 
-                        # Auto-detect hot-plugged headphones or changed Windows default output (~every 2s or on monitor error)
-                        spk_poll_blocks += 1
-                        if mon_failed or ((mon_on or mic_preview) and not mon_name_cfg and spk_poll_blocks >= 100):
-                            spk_poll_blocks = 0
-                            cur_win_spk = _get_windows_default_speaker_id()
-                            if mon_failed or (cur_win_spk and last_win_spk and cur_win_spk != last_win_spk):
-                                with self._lock:
-                                    self._need_pa_refresh = True
+                        if mon_rev_changed:
+                            cur_mon_rev = latest_mon_rev
+                            if has_virtual_mic:
+                                _stop_mon(wait=False)
+                                mon_idx, mon_sr, mon_ch = self._resolve_monitor_device(
+                                    exclude_name=primary_dev_name
+                                )
+                                if primary_idx is not None and mon_idx == primary_idx:
+                                    mon_idx = None
+                                mon_backoff_sec = 1.5
+                                mon_retry_after = 0.0
+                            else:
                                 should_reconnect = True
                                 break
 
@@ -1093,7 +1319,7 @@ class AudioRouter:
                             mon_idle_blocks += 1
                             # Close headphone monitor lazily after ~1.2s idle so headphones stay free
                             if mon_queue is not None and mon_idle_blocks >= 60:
-                                _stop_mon()
+                                _stop_mon(wait=False)
                         else:
                             mon_idle_blocks = 0
 
@@ -1169,19 +1395,40 @@ class AudioRouter:
                             mon_mix = zero_block
 
                         if mon_idx is not None and (mon_on or mic_preview) and (want_mon_audio or mon_queue is not None):
-                            if mon_queue is None and want_mon_audio:
+                            now_mono = time.monotonic()
+                            if (
+                                mon_queue is None
+                                and want_mon_audio
+                                and not mon_closing_threads
+                                and now_mono >= mon_retry_after
+                            ):
                                 mon_resampler = _ContinuousResampler(MIXER_SR, mon_sr)
-                                mon_queue, mon_thread, mon_stop_ev = _start_mon(mon_idx, mon_sr, mon_ch)
+                                mon_queue, mon_thread, mon_stop_ev, mon_state = _start_mon(
+                                    mon_idx, mon_sr, mon_ch
+                                )
+                                mon_started_at = now_mono
                             if mon_queue is not None:
+                                if (
+                                    (now_mono - mon_started_at) >= 2.0
+                                    and not (mon_state is not None and mon_state["failed"])
+                                ):
+                                    mon_backoff_sec = 1.5
                                 m_res = mon_resampler.process(mon_mix)
                                 if m_res.size > 0:
                                     m_out = _to_channels(m_res, mon_ch)
                                     try:
                                         mon_queue.put_nowait(m_out)
                                     except queue.Full:
-                                        pass
+                                        try:
+                                            mon_queue.get_nowait()
+                                        except queue.Empty:
+                                            pass
+                                        try:
+                                            mon_queue.put_nowait(m_out)
+                                        except queue.Full:
+                                            pass
                         elif not (mon_on or mic_preview) and mon_queue is not None:
-                            _stop_mon()
+                            _stop_mon(wait=False)
 
                         p_mix = mic_mix if has_virtual_mic else mon_mix
                         p_res = primary_resampler.process(p_mix)
@@ -1194,7 +1441,7 @@ class AudioRouter:
                     if should_reconnect:
                         time.sleep(0.5)
                 finally:
-                    _stop_mon()
+                    _stop_mon(wait=True)
                     if mic_stream is not None:
                         try:
                             mic_stream.stop()
@@ -1205,15 +1452,28 @@ class AudioRouter:
                 if not should_reconnect:
                     break
         finally:
+            for t in list(mon_closing_threads):
+                if t.is_alive():
+                    t.join(timeout=0.5)
+            mon_closing_threads.clear()
             with self._lock:
                 self._mixer_running = False
                 # Signal any lingering waiter events
                 if self._active_voice_done is not None:
                     self._active_voice_done.set()
                     self._active_voice = None
+                    self._active_voice_pos = 0
                     self._active_voice_done = None
                 # If new audio arrived right as we closed, restart immediately
                 if (self._voice_queue or self._bg_playing or self._active_sfx or self._lb_queue) and not self._shutdown:
                     self._mixer_running = True
-                    self._mixer_thread = threading.Thread(target=self._mixer_loop, daemon=True)
+                    self._mixer_thread = threading.Thread(
+                        target=self._mixer_loop,
+                        name="AudioRouterMixer",
+                        daemon=True,
+                    )
                     self._mixer_thread.start()
+                else:
+                    while self._voice_queue:
+                        _, _, ev = self._voice_queue.popleft()
+                        ev.set()

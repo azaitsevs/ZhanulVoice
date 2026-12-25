@@ -18,6 +18,7 @@ Optimizations (zero extra dependencies, site-packages untouched):
 from __future__ import annotations
 
 import math
+import os
 import queue
 import threading
 from typing import Callable, Iterator, List, Optional, Tuple
@@ -183,6 +184,15 @@ class PocketFastRunner:
         self._scratch_kv: Optional[List[torch.Tensor]] = None
         self._scratch_cap: int = 0
         self._mimi_conv_modules: List[Tuple[str, nn.Module]] = []
+
+        # Persistent CPU worker pool (avoids per-thread MKL/oneDNN/OpenMP TLS leaks on Windows)
+        self._cpu_pool_lock = threading.Lock()
+        self._cpu_flow_q: Optional["queue.Queue[Optional[dict]]"] = None
+        self._cpu_mimi_q: Optional["queue.Queue[Optional[dict]]"] = None
+        self._cpu_flow_th: Optional[threading.Thread] = None
+        self._cpu_mimi_th: Optional[threading.Thread] = None
+        self._cpu_pool_shutdown: bool = False
+        self._full_cpu_mask: int = (1 << min(64, max(1, os.cpu_count() or 1))) - 1
 
         # CUDA Graph static state
         self._cuda_graph = None
@@ -426,8 +436,259 @@ class PocketFastRunner:
             self._g_eos = None
             self._off_pool = None
 
+    def _cpu_flow_worker_loop(self, q: "queue.Queue[Optional[dict]]") -> None:
+        sched = get_cpu_scheduler()
+        last_mask: Optional[int] = None
+        last_prio: Optional[int] = None
+        while True:
+            job = q.get()
+            if job is None:
+                break
+            fl = None
+            prepared = None
+            kv_caches = None
+            text_emb = None
+            cur_in = None
+            inp = None
+            h = None
+            noise_buf = None
+            next_lat = None
+            pending = None
+            cat = None
+            batch_q = None
+            res_q = None
+            cancel_evt = None
+            cancel_check = None
+            gen_done_evt = None
+            batch_sched = None
+            try:
+                batch_q = job["batch_q"]
+                res_q = job["res_q"]
+                cancel_evt = job["cancel_evt"]
+                cancel_check = job["cancel_check"]
+                gen_done_evt = job["gen_done_evt"]
+
+                target_mask = job["mask"]
+                if target_mask is not None:
+                    target_prio = int(job["prio"])
+                else:
+                    target_mask = self._full_cpu_mask
+                    target_prio = 0
+                if (target_mask, target_prio) != (last_mask, last_prio) or job["mask"] is not None:
+                    sched.pin_current_thread(target_mask, priority=target_prio)
+                    last_mask = target_mask
+                    last_prio = target_prio
+
+                fl = self.model.flow_lm
+                prepared = job["prepared"]
+                kv_caches = job["kv_caches"]
+                prompt_len = job["prompt_len"]
+                token_count = job["token_count"]
+                max_gen_len = job["max_gen_len"]
+                frames_after_eos = job["frames_after_eos"]
+                batch_sched = job["batch_sched"]
+                std = job["std"]
+                noise_clamp = job["noise_clamp"]
+                eos_thr = job["eos_thr"]
+                ldim = job["ldim"]
+
+                with torch.no_grad():
+                    if not (cancel_evt.is_set() or (cancel_check is not None and cancel_check())):
+                        text_emb = fl.conditioner(prepared)
+                        _ = self._flow_transformer_eager(text_emb, kv_caches, prompt_len)
+                        base_off = prompt_len + token_count
+
+                        cur_in = fl.bos_emb.view(1, 1, -1)
+                        noise_buf = torch.empty((1, ldim), dtype=torch.float32, device=self.device)
+                        eos_step: Optional[int] = None
+                        pending = []
+                        bi = 0
+                        target_bs = batch_sched[0]
+
+                        for step in range(max_gen_len):
+                            if cancel_evt.is_set() or (cancel_check is not None and cancel_check()):
+                                break
+                            inp = fl.input_linear(cur_in)
+                            h = self._flow_transformer_eager(inp, kv_caches, base_off + step)
+                            h = fl.out_norm(h)[:, -1].float()
+                            if (fl.out_eos(h) > eos_thr).item() and eos_step is None:
+                                eos_step = step
+                            if eos_step is not None and step >= eos_step + frames_after_eos:
+                                break
+                            self._sample_noise(noise_buf, std, noise_clamp)
+                            next_lat = (noise_buf + self._flow_net(h, noise_buf)).unsqueeze(1)
+                            cur_in = next_lat
+                            pending.append(next_lat)
+                            if len(pending) >= target_bs:
+                                cat = torch.cat(pending, dim=1) if len(pending) > 1 else pending[0]
+                                pending.clear()
+                                batch_q.put(cat)
+                                cat = None
+                                bi += 1
+                                target_bs = batch_sched[min(bi, len(batch_sched) - 1)]
+
+                        if pending and not (
+                            cancel_evt.is_set() or (cancel_check is not None and cancel_check())
+                        ):
+                            cat = torch.cat(pending, dim=1) if len(pending) > 1 else pending[0]
+                            pending.clear()
+                            batch_q.put(cat)
+                            cat = None
+            except Exception as exc:
+                if res_q is not None:
+                    res_q.put(("e", exc))
+                elif job is not None:
+                    rq = job.get("res_q")
+                    if rq is not None:
+                        rq.put(("e", exc))
+            finally:
+                if batch_q is None and job is not None:
+                    batch_q = job.get("batch_q")
+                if gen_done_evt is None and job is not None:
+                    gen_done_evt = job.get("gen_done_evt")
+                if batch_q is not None:
+                    batch_q.put(None)
+                if gen_done_evt is not None:
+                    gen_done_evt.set()
+                job = None
+                fl = None
+                prepared = None
+                kv_caches = None
+                text_emb = None
+                cur_in = None
+                inp = None
+                h = None
+                noise_buf = None
+                next_lat = None
+                pending = None
+                cat = None
+                batch_q = None
+                res_q = None
+                cancel_evt = None
+                cancel_check = None
+                gen_done_evt = None
+                batch_sched = None
+
+    def _cpu_mimi_worker_loop(self, q: "queue.Queue[Optional[dict]]") -> None:
+        sched = get_cpu_scheduler()
+        last_mask: Optional[int] = None
+        last_prio: Optional[int] = None
+        while True:
+            job = q.get()
+            if job is None:
+                break
+            batch_q = None
+            res_q = None
+            cancel_evt = None
+            cancel_check = None
+            dec_done_evt = None
+            mimi_conv_state = None
+            mimi_kv = None
+            cat = None
+            wav = None
+            try:
+                batch_q = job["batch_q"]
+                res_q = job["res_q"]
+                cancel_evt = job["cancel_evt"]
+                cancel_check = job["cancel_check"]
+                dec_done_evt = job["dec_done_evt"]
+                mimi_conv_state = job["mimi_conv_state"]
+                mimi_kv = job["mimi_kv"]
+
+                target_mask = job["mask"]
+                if target_mask is not None:
+                    target_prio = int(job["prio"])
+                else:
+                    target_mask = self._full_cpu_mask
+                    target_prio = 0
+                if (target_mask, target_prio) != (last_mask, last_prio) or job["mask"] is not None:
+                    sched.pin_current_thread(target_mask, priority=target_prio)
+                    last_mask = target_mask
+                    last_prio = target_prio
+
+                m_off = 0
+                with torch.no_grad():
+                    while True:
+                        cat = batch_q.get()
+                        if cat is None or cancel_evt.is_set() or (
+                            cancel_check is not None and cancel_check()
+                        ):
+                            break
+                        wav, m_off = self._mimi_decode_fast(cat, mimi_conv_state, mimi_kv, m_off)
+                        cat = None
+                        if not (cancel_evt.is_set() or (cancel_check is not None and cancel_check())):
+                            res_q.put(("c", wav[0, 0]))
+                        wav = None
+                res_q.put(("d", None))
+            except Exception as exc:
+                if res_q is not None:
+                    res_q.put(("e", exc))
+                elif job is not None:
+                    rq = job.get("res_q")
+                    if rq is not None:
+                        rq.put(("e", exc))
+            finally:
+                if dec_done_evt is None and job is not None:
+                    dec_done_evt = job.get("dec_done_evt")
+                if dec_done_evt is not None:
+                    dec_done_evt.set()
+                job = None
+                batch_q = None
+                res_q = None
+                cancel_evt = None
+                cancel_check = None
+                dec_done_evt = None
+                mimi_conv_state = None
+                mimi_kv = None
+                cat = None
+                wav = None
+
+    def _ensure_cpu_workers(self) -> None:
+        with self._cpu_pool_lock:
+            if self._cpu_pool_shutdown:
+                raise RuntimeError("PocketFastRunner released")
+            if self._cpu_flow_th is None or not self._cpu_flow_th.is_alive():
+                flow_q: "queue.Queue[Optional[dict]]" = queue.Queue()
+                self._cpu_flow_q = flow_q
+                self._cpu_flow_th = threading.Thread(
+                    target=self._cpu_flow_worker_loop,
+                    args=(flow_q,),
+                    name="PocketFastFlowWorker",
+                    daemon=True,
+                )
+                self._cpu_flow_th.start()
+            if self._cpu_mimi_th is None or not self._cpu_mimi_th.is_alive():
+                mimi_q: "queue.Queue[Optional[dict]]" = queue.Queue()
+                self._cpu_mimi_q = mimi_q
+                self._cpu_mimi_th = threading.Thread(
+                    target=self._cpu_mimi_worker_loop,
+                    args=(mimi_q,),
+                    name="PocketFastMimiWorker",
+                    daemon=True,
+                )
+                self._cpu_mimi_th.start()
+
     def release(self) -> None:
-        """Drop CUDA Graph, static buffers, scratch KV caches, and RoPE tables."""
+        """Shut down persistent CPU workers and drop CUDA Graph, buffers, and RoPE tables."""
+        with self._cpu_pool_lock:
+            self._cpu_pool_shutdown = True
+            flow_q = self._cpu_flow_q
+            mimi_q = self._cpu_mimi_q
+            flow_th = self._cpu_flow_th
+            mimi_th = self._cpu_mimi_th
+            self._cpu_flow_q = None
+            self._cpu_mimi_q = None
+            self._cpu_flow_th = None
+            self._cpu_mimi_th = None
+            if flow_q is not None:
+                flow_q.put(None)
+            if mimi_q is not None:
+                mimi_q.put(None)
+        if flow_th is not None:
+            flow_th.join(timeout=2.0)
+        if mimi_th is not None:
+            mimi_th.join(timeout=2.0)
+
         if self._cuda_graph is not None:
             try:
                 self._cuda_graph.reset()
@@ -810,83 +1071,53 @@ class PocketFastRunner:
                 yield wav[0, 0]
             return
 
-        # Dual-thread pipelined execution (either strict 2-Core Split for gaming or 3T desktop).
+        # Persistent dual-thread pipelined execution (strict 2-Core Split for gaming or 3T desktop).
+        self._ensure_cpu_workers()
         cancel_evt = threading.Event()
         batch_q: "queue.Queue[Optional[torch.Tensor]]" = queue.Queue()
         res_q: "queue.Queue[Tuple[str, object]]" = queue.Queue()
+        gen_done_evt = threading.Event()
+        dec_done_evt = threading.Event()
 
-        def _is_cancelled() -> bool:
-            return cancel_evt.is_set() or (cancel_check is not None and cancel_check())
+        mimi_job = {
+            "mask": dec_mask,
+            "prio": worker_prio,
+            "batch_q": batch_q,
+            "res_q": res_q,
+            "cancel_evt": cancel_evt,
+            "cancel_check": cancel_check,
+            "dec_done_evt": dec_done_evt,
+            "mimi_conv_state": mimi_conv_state,
+            "mimi_kv": mimi_kv,
+        }
+        flow_job = {
+            "mask": gen_mask,
+            "prio": worker_prio,
+            "prepared": prepared,
+            "kv_caches": kv_caches,
+            "prompt_len": prompt_len,
+            "token_count": token_count,
+            "max_gen_len": max_gen_len,
+            "frames_after_eos": frames_after_eos,
+            "batch_sched": batch_sched,
+            "std": std,
+            "noise_clamp": noise_clamp,
+            "eos_thr": eos_thr,
+            "ldim": ldim,
+            "batch_q": batch_q,
+            "res_q": res_q,
+            "cancel_evt": cancel_evt,
+            "cancel_check": cancel_check,
+            "gen_done_evt": gen_done_evt,
+        }
 
-        def dec_worker() -> None:
-            if dec_mask is not None:
-                sched.pin_current_thread(dec_mask, priority=worker_prio)
-            m_off = 0
-            try:
-                with torch.no_grad():
-                    while True:
-                        cat = batch_q.get()
-                        if cat is None or _is_cancelled():
-                            break
-                        wav, m_off = self._mimi_decode_fast(cat, mimi_conv_state, mimi_kv, m_off)
-                        if not _is_cancelled():
-                            res_q.put(("c", wav[0, 0]))
-                res_q.put(("d", None))
-            except Exception as exc:
-                res_q.put(("e", exc))
-
-        def gen_worker() -> None:
-            if gen_mask is not None:
-                sched.pin_current_thread(gen_mask, priority=worker_prio)
-            try:
-                with torch.no_grad():
-                    if _is_cancelled():
-                        batch_q.put(None)
-                        return
-                    text_emb = fl.conditioner(prepared)
-                    _ = self._flow_transformer_eager(text_emb, kv_caches, prompt_len)
-                    base_off = prompt_len + token_count
-
-                    cur_in = fl.bos_emb.view(1, 1, -1)
-                    noise_buf = torch.empty((1, ldim), dtype=torch.float32, device=self.device)
-                    eos_step: Optional[int] = None
-                    pending: List[torch.Tensor] = []
-                    bi = 0
-                    target_bs = batch_sched[0]
-
-                    for step in range(max_gen_len):
-                        if _is_cancelled():
-                            break
-                        inp = fl.input_linear(cur_in)
-                        h = self._flow_transformer_eager(inp, kv_caches, base_off + step)
-                        h = fl.out_norm(h)[:, -1].float()
-                        if (fl.out_eos(h) > eos_thr).item() and eos_step is None:
-                            eos_step = step
-                        if eos_step is not None and step >= eos_step + frames_after_eos:
-                            break
-                        self._sample_noise(noise_buf, std, noise_clamp)
-                        next_lat = (noise_buf + self._flow_net(h, noise_buf)).unsqueeze(1)
-                        cur_in = next_lat
-                        pending.append(next_lat)
-                        if len(pending) >= target_bs:
-                            cat = torch.cat(pending, dim=1) if len(pending) > 1 else pending[0]
-                            pending.clear()
-                            batch_q.put(cat)
-                            bi += 1
-                            target_bs = batch_sched[min(bi, len(batch_sched) - 1)]
-
-                    if pending and not _is_cancelled():
-                        cat = torch.cat(pending, dim=1) if len(pending) > 1 else pending[0]
-                        batch_q.put(cat)
-            except Exception as exc:
-                res_q.put(("e", exc))
-            finally:
-                batch_q.put(None)
-
-        dec_th = threading.Thread(target=dec_worker, name="PocketFastMimi", daemon=True)
-        gen_th = threading.Thread(target=gen_worker, name="PocketFastFlow", daemon=True)
-        dec_th.start()
-        gen_th.start()
+        with self._cpu_pool_lock:
+            flow_q = self._cpu_flow_q
+            mimi_q = self._cpu_mimi_q
+            if self._cpu_pool_shutdown or flow_q is None or mimi_q is None:
+                raise RuntimeError("PocketFastRunner released")
+            mimi_q.put(mimi_job)
+            flow_q.put(flow_job)
 
         try:
             while True:
@@ -902,8 +1133,8 @@ class PocketFastRunner:
         finally:
             cancel_evt.set()
             batch_q.put(None)
-            gen_th.join(timeout=2.0)
-            dec_th.join(timeout=2.0)
+            gen_done_evt.wait(timeout=10.0)
+            dec_done_evt.wait(timeout=10.0)
 
     def generate_audio_stream(
         self,
