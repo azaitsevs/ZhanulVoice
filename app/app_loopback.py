@@ -511,10 +511,13 @@ class ProcessLoopbackCapturer:
             daemon=True,
         )
         self._thread.start()
-        ready_ev.wait(timeout=3.0)
+        ready = ready_ev.wait(timeout=3.0)
         if start_err:
             self.stop()
             raise RuntimeError(start_err[0])
+        if not ready:
+            self.stop()
+            raise RuntimeError("Таймаут запуска захвата аудио окна (3 с). Попробуйте ещё раз.")
 
     def stop(self) -> None:
         self._stop_event.set()

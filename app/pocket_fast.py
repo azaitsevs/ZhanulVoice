@@ -20,7 +20,9 @@ from __future__ import annotations
 import math
 import os
 import queue
+import re
 import threading
+import unicodedata
 from typing import Callable, Iterator, List, Optional, Tuple
 
 import torch
@@ -32,6 +34,132 @@ from app.cpu_scheduler import get_cpu_scheduler
 CUDA_GRAPH_MAX_CAP = 1024
 DEFAULT_BATCH_SCHED: Tuple[int, ...] = (1, 2, 4, 6)
 DEFAULT_MAX_TOKENS_PER_CHUNK = 50
+SAFE_MAX_TOKENS_PER_CHUNK = 46
+
+_CLAUSE_BREAK_WORDS = frozenset(
+    {
+        "а", "но", "что", "чтобы", "когда", "если", "потому", "или", "и",
+        "хотя", "пока", "где", "куда", "поэтому", "зато", "ведь",
+        "and", "but", "because", "when", "if", "that", "which",
+    }
+)
+
+
+def _strip_stress_and_punct(word: str) -> str:
+    w = unicodedata.normalize("NFD", word).replace("\u0301", "")
+    w = unicodedata.normalize("NFC", w)
+    return w.strip(".,!?;:\"'()[]{}«»—–-").lower()
+
+
+def split_text_for_pocket(
+    tokenizer,
+    text: str,
+    max_tokens: int = SAFE_MAX_TOKENS_PER_CHUNK,
+    pad_with_spaces_for_short_inputs: bool = False,
+    remove_semicolons: bool = False,
+) -> List[str]:
+    """Split text into chunks guaranteed <= max_tokens AFTER prepare_text_prompt().
+
+    Prevents PocketTTS's 50-token limit warning & skipped words on long unpunctuated
+    Russian sentences (where stress marks expand Cyrillic BPE token counts).
+    """
+    from pocket_tts.models.tts_model import prepare_text_prompt
+
+    if not text or not text.strip():
+        return []
+
+    def _prompt_tok_len(s: str) -> int:
+        fmt, _ = prepare_text_prompt(
+            s, pad_with_spaces_for_short_inputs, remove_semicolons
+        )
+        return int(tokenizer(fmt).tokens.shape[1])
+
+    # Preserve exact input (including short-word leading-space padding) when already safe
+    if _prompt_tok_len(text) <= max_tokens:
+        return [text]
+
+    raw_sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?\n…])\s+", text.strip())
+        if s and s.strip()
+    ]
+    pieces: List[str] = []
+
+    def _split_long_words(seg: str) -> List[str]:
+        words = seg.split()
+        out_parts: List[str] = []
+        i = 0
+        n = len(words)
+        while i < n:
+            best = 0
+            # Linear scan handles prepare_text_prompt's <5-word space-padding cliff cleanly
+            for count in range(1, n - i + 1):
+                tlen = _prompt_tok_len(" ".join(words[i : i + count]))
+                if tlen <= max_tokens:
+                    best = count
+                elif count >= 5 and tlen > max_tokens + 6:
+                    break
+            if best == 0:
+                word = words[i]
+                pos = 0
+                wlen = len(word)
+                while pos < wlen:
+                    clo, chi = 1, wlen - pos
+                    cbest = 1
+                    while clo <= chi:
+                        cmid = (clo + chi) // 2
+                        if _prompt_tok_len(word[pos : pos + cmid]) <= max_tokens:
+                            cbest = cmid
+                            clo = cmid + 1
+                        else:
+                            chi = cmid - 1
+                    out_parts.append(word[pos : pos + cbest])
+                    pos += cbest
+                i += 1
+                continue
+
+            cut = i + best
+            if cut < n:
+                min_idx = i + max(1, int(best * 0.45))
+                for idx in range(cut, min_idx - 1, -1):
+                    if _strip_stress_and_punct(words[idx]) in _CLAUSE_BREAK_WORDS:
+                        if _prompt_tok_len(" ".join(words[i:idx])) <= max_tokens:
+                            cut = idx
+                            break
+            out_parts.append(" ".join(words[i:cut]))
+            i = cut
+        return out_parts
+
+    for sent in raw_sentences:
+        if _prompt_tok_len(sent) <= max_tokens:
+            pieces.append(sent)
+            continue
+        clauses = [
+            c.strip()
+            for c in re.split(r"(?<=[,;:])\s+", sent)
+            if c and c.strip()
+        ]
+        for clause in clauses:
+            if _prompt_tok_len(clause) <= max_tokens:
+                pieces.append(clause)
+            else:
+                pieces.extend(_split_long_words(clause))
+
+    chunks: List[str] = []
+    cur = ""
+    for piece in pieces:
+        if not cur:
+            cur = piece
+            continue
+        cand = f"{cur} {piece}"
+        if _prompt_tok_len(cand) <= max_tokens:
+            cur = cand
+        else:
+            chunks.append(cur)
+            cur = piece
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 _CUDA_CAPTURE_STREAM = None
 
@@ -191,6 +319,7 @@ class PocketFastRunner:
         self._cpu_mimi_q: Optional["queue.Queue[Optional[dict]]"] = None
         self._cpu_flow_th: Optional[threading.Thread] = None
         self._cpu_mimi_th: Optional[threading.Thread] = None
+        self._jit_th: Optional[threading.Thread] = None
         self._cpu_pool_shutdown: bool = False
         self._full_cpu_mask: int = (1 << min(64, max(1, os.cpu_count() or 1))) - 1
 
@@ -237,19 +366,45 @@ class PocketFastRunner:
         for p in fused.parameters():
             p.requires_grad_(False)
 
+        # Immediately expose eager FusedFlowNet (~18ms) so PocketTTS is ready right away;
+        # compile optimized TorchScript JIT graph asynchronously on CPU.
+        self._flow_net = fused
         if self.device == "cpu":
-            try:
-                with torch.no_grad():
-                    d_c = torch.zeros((1, int(fl.dim)), device=self.device, dtype=torch.float32)
-                    d_x = torch.zeros((1, int(fl.ldim)), device=self.device, dtype=torch.float32)
-                    self._flow_net = torch.jit.optimize_for_inference(
-                        torch.jit.freeze(torch.jit.trace(fused, (d_c, d_x)))
-                    )
-            except Exception as exc:
-                print(f"[PocketFastRunner] JIT trace fallback to eager FusedFlowNet: {exc}")
-                self._flow_net = fused
-        else:
-            self._flow_net = fused
+            dim_c = int(fl.dim)
+            dim_x = int(fl.ldim)
+            src_flow_net = fl.flow_net
+
+            def _jit_warmup() -> None:
+                try:
+                    import ctypes
+
+                    k32 = ctypes.windll.kernel32
+                    k32.SetThreadPriority(k32.GetCurrentThread(), -1)  # THREAD_PRIORITY_BELOW_NORMAL
+                except Exception:
+                    pass
+                with self._cpu_pool_lock:
+                    if self._cpu_pool_shutdown:
+                        return
+                try:
+                    fused_jit = FusedFlowNet(src_flow_net).to("cpu").eval()
+                    for p in fused_jit.parameters():
+                        p.requires_grad_(False)
+                    with torch.no_grad():
+                        d_c = torch.zeros((1, dim_c), device="cpu", dtype=torch.float32)
+                        d_x = torch.zeros((1, dim_x), device="cpu", dtype=torch.float32)
+                        optimized = torch.jit.optimize_for_inference(
+                            torch.jit.freeze(torch.jit.trace(fused_jit, (d_c, d_x)))
+                        )
+                    with self._cpu_pool_lock:
+                        if not self._cpu_pool_shutdown:
+                            self._flow_net = optimized
+                except Exception as exc:
+                    print(f"[PocketFastRunner] Async JIT trace fallback to eager FusedFlowNet: {exc}")
+
+            self._jit_th = threading.Thread(
+                target=_jit_warmup, name="PocketFastJitWarmup", daemon=True
+            )
+            self._jit_th.start()
 
         from pocket_tts.modules.conv import StreamingConv1d, StreamingConvTranspose1d
 
@@ -505,6 +660,7 @@ class PocketFastRunner:
                         base_off = prompt_len + token_count
 
                         cur_in = fl.bos_emb.view(1, 1, -1)
+                        flow_net = self._flow_net
                         noise_buf = torch.empty((1, ldim), dtype=torch.float32, device=self.device)
                         eos_step: Optional[int] = None
                         pending = []
@@ -522,7 +678,7 @@ class PocketFastRunner:
                             if eos_step is not None and step >= eos_step + frames_after_eos:
                                 break
                             self._sample_noise(noise_buf, std, noise_clamp)
-                            next_lat = (noise_buf + self._flow_net(h, noise_buf)).unsqueeze(1)
+                            next_lat = (noise_buf + flow_net(h, noise_buf)).unsqueeze(1)
                             cur_in = next_lat
                             pending.append(next_lat)
                             if len(pending) >= target_bs:
@@ -683,14 +839,18 @@ class PocketFastRunner:
             mimi_q = self._cpu_mimi_q
             flow_th = self._cpu_flow_th
             mimi_th = self._cpu_mimi_th
+            jit_th = self._jit_th
             self._cpu_flow_q = None
             self._cpu_mimi_q = None
             self._cpu_flow_th = None
             self._cpu_mimi_th = None
+            self._jit_th = None
             if flow_q is not None:
                 flow_q.put(None)
             if mimi_q is not None:
                 mimi_q.put(None)
+        if jit_th is not None and jit_th.is_alive():
+            jit_th.join(timeout=2.0)
         if flow_th is not None:
             flow_th.join(timeout=2.0)
         if mimi_th is not None:
@@ -1051,6 +1211,7 @@ class PocketFastRunner:
             _ = self._flow_transformer_eager(text_emb, kv_caches, prompt_len)
             base_off = prompt_len + token_count
             cur_in = fl.bos_emb.view(1, 1, -1)
+            flow_net = self._flow_net
             noise_buf = torch.empty((1, ldim), dtype=torch.float32, device=self.device)
             eos_step: Optional[int] = None
             pending: List[torch.Tensor] = []
@@ -1069,7 +1230,7 @@ class PocketFastRunner:
                 if eos_step is not None and step >= eos_step + frames_after_eos:
                     break
                 self._sample_noise(noise_buf, std, noise_clamp)
-                next_lat = (noise_buf + self._flow_net(h, noise_buf)).unsqueeze(1)
+                next_lat = (noise_buf + flow_net(h, noise_buf)).unsqueeze(1)
                 cur_in = next_lat
                 pending.append(next_lat)
                 if len(pending) >= target_bs:
@@ -1164,13 +1325,13 @@ class PocketFastRunner:
         if not self.supported:
             raise RuntimeError("PocketFastRunner is not supported for this model configuration.")
 
-        from pocket_tts.models.tts_model import prepare_text_prompt, split_into_best_sentences
+        from pocket_tts.models.tts_model import prepare_text_prompt
 
         fl = self.model.flow_lm
-        chunks = split_into_best_sentences(
+        chunks = split_text_for_pocket(
             fl.conditioner.tokenizer,
             text,
-            max_tokens=DEFAULT_MAX_TOKENS_PER_CHUNK,
+            max_tokens=SAFE_MAX_TOKENS_PER_CHUNK,
             pad_with_spaces_for_short_inputs=self.model.pad_with_spaces_for_short_inputs,
             remove_semicolons=self.model.remove_semicolons,
         )

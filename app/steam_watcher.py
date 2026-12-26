@@ -629,6 +629,8 @@ class SteamChatWatcher:
 
         self._overlay_capture: bool = False
         self._suppressed_vks: Set[int] = set()
+        self._passed_down_vks: Set[int] = set()
+        self._pre_overlay_held_vks: Set[int] = set()
 
         # Configurable main overlay hotkey (default: ` / ё, no modifiers)
         self._overlay_vk: int = VK_OEM_3
@@ -704,9 +706,19 @@ class SteamChatWatcher:
                 WH_KEYBOARD_LL, self._hook_proc, None, 0
             )
 
+    def _set_overlay_capture_state(self, active: bool) -> None:
+        new_val = bool(active)
+        if new_val and not self._overlay_capture:
+            self._pre_overlay_held_vks = {
+                vk for vk in list(self._passed_down_vks) if _is_key_down(vk)
+            }
+        elif not new_val:
+            self._pre_overlay_held_vks.clear()
+        self._overlay_capture = new_val
+
     def set_overlay_capture(self, active: bool) -> None:
         """Enable/disable zero-focus-steal keyboard interception while the overlay is open."""
-        self._overlay_capture = bool(active)
+        self._set_overlay_capture_state(active)
 
     def set_overlay_hotkey(self, vk: int, mods: str = "") -> None:
         """Configure the global main overlay hotkey (Win32 VK + optional Ctrl/Alt/Shift)."""
@@ -729,7 +741,7 @@ class SteamChatWatcher:
 
     def start_key_capture(self, on_captured: Callable[[int, str], None]) -> None:
         """Arm one-shot global key recording for rebinding the main overlay hotkey."""
-        self._overlay_capture = False
+        self._set_overlay_capture_state(False)
         self._key_capture_cb = on_captured
         self._request_hotkey_sync()
 
@@ -836,7 +848,7 @@ class SteamChatWatcher:
                     if now - self._last_hotkey_ts > 0.20:
                         self._last_hotkey_ts = now
                         if self._overlay_capture:
-                            self._overlay_capture = False
+                            self._set_overlay_capture_state(False)
                             self._emit_overlay_key("dismiss", "")
                         else:
                             hwnd = int(user32.GetForegroundWindow() or 0)
@@ -849,7 +861,7 @@ class SteamChatWatcher:
                                 self._overlay_vk, self._overlay_mods
                             ):
                                 continue
-                            self._overlay_capture = True
+                            self._set_overlay_capture_state(True)
                             if self._on_quick_hotkey:
                                 self._on_quick_hotkey(hwnd)
         finally:
@@ -871,15 +883,31 @@ class SteamChatWatcher:
                 vk = int(kbd.vkCode)
                 flags = int(kbd.flags)
                 if w_param in (WM_KEYUP, WM_SYSKEYUP):
-                    # Eat key-up ONLY for keys whose key-down we suppressed (prevents stuck game movement keys!)
-                    if not (flags & 0x10) and vk in self._suppressed_vks:
-                        self._suppressed_vks.discard(vk)
-                        return 1
+                    if not (flags & 0x10):
+                        self._passed_down_vks.discard(vk)
+                        self._pre_overlay_held_vks.discard(vk)
+                        # Eat key-up ONLY for keys whose key-down we suppressed (prevents stuck game movement keys!)
+                        if vk in self._suppressed_vks:
+                            self._suppressed_vks.discard(vk)
+                            return 1
                 elif w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if (
+                        not (flags & 0x10)
+                        and self._overlay_capture
+                        and vk in self._pre_overlay_held_vks
+                        and vk != self._overlay_vk
+                        and vk != VK_ESCAPE
+                        and vk not in MODIFIER_VKS
+                    ):
+                        # Swallow auto-repeat of keys held before overlay opened without adding to _suppressed_vks,
+                        # so KEYUP still reaches the game (no stuck W/A/S/D) and no repeat chars leak into input.
+                        return 1
                     suppress = self._handle_keydown(vk, int(kbd.scanCode), flags)
                     if suppress:
                         self._suppressed_vks.add(vk)
                         return 1
+                    elif not (flags & 0x10) and vk not in MODIFIER_VKS:
+                        self._passed_down_vks.add(vk)
             except Exception as exc:
                 print(f"[SteamWatcher] Hook handler error: {exc}")
         return user32.CallNextHookEx(self._hook_id, n_code, w_param, l_param)
@@ -911,7 +939,7 @@ class SteamChatWatcher:
                     ch = _vk_to_unicode(vk, scan, tid)
                     self._emit_overlay_key("tilde", ch)
                 else:
-                    self._overlay_capture = False
+                    self._set_overlay_capture_state(False)
                     self._emit_overlay_key("dismiss", "")
                 return True
             if (
@@ -933,7 +961,7 @@ class SteamChatWatcher:
             now = time.monotonic()
             if now - self._last_hotkey_ts > 0.20:
                 self._last_hotkey_ts = now
-                self._overlay_capture = False
+                self._set_overlay_capture_state(False)
                 self._emit_overlay_key("dismiss", "")
             return True
 
@@ -948,13 +976,13 @@ class SteamChatWatcher:
             return False
         # Allow Alt+Tab and cleanly dismiss overlay if user switches apps
         if alt and vk == VK_TAB:
-            self._overlay_capture = False
+            self._set_overlay_capture_state(False)
             self._emit_overlay_key("dismiss", "")
             return False
 
         # Escape closes overlay immediately and NEVER reaches the game (no Minecraft pause menu!)
         if vk == VK_ESCAPE:
-            self._overlay_capture = False
+            self._set_overlay_capture_state(False)
             self._emit_overlay_key("dismiss", "")
             return True
 
@@ -1063,7 +1091,7 @@ class SteamChatWatcher:
                 if now - self._last_stop_ts > 0.15:
                     self._last_stop_ts = now
                     if self._overlay_capture:
-                        self._overlay_capture = False
+                        self._set_overlay_capture_state(False)
                         self._emit_overlay_key("dismiss", "")
                     if self._on_stop_all_hotkey:
                         self._on_stop_all_hotkey()
@@ -1093,7 +1121,7 @@ class SteamChatWatcher:
             if now - self._last_hotkey_ts > 0.20:
                 self._last_hotkey_ts = now
                 # Arm capture synchronously right now so fast combos like key -> 1 NEVER leak into the game!
-                self._overlay_capture = True
+                self._set_overlay_capture_state(True)
                 if self._on_quick_hotkey:
                     self._on_quick_hotkey(int(hwnd or 0))
             return True  # Suppress bound hotkey in underlying window
@@ -1103,7 +1131,7 @@ class SteamChatWatcher:
             now = time.monotonic()
             if now - self._last_hotkey_ts > 0.30:
                 self._last_hotkey_ts = now
-                self._overlay_capture = True
+                self._set_overlay_capture_state(True)
                 if self._on_quick_hotkey:
                     self._on_quick_hotkey(int(hwnd or 0))
             return True

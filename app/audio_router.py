@@ -28,6 +28,29 @@ BLOCK_SIZE = 960  # Exact 20ms frame at 48 kHz (matches Discord/Opus/WASAPI nati
 COM_PYCAW_LOCK = threading.Lock()
 
 
+def _is_hifi_cable_name(name: str) -> bool:
+    low = (name or "").lower()
+    return "hi-fi cable" in low or "hifi cable" in low
+
+
+def _is_virtual_mic_render_name(name: str) -> bool:
+    low = (name or "").lower()
+    if not low or _is_hifi_cable_name(low):
+        return False
+    return any(
+        k in low for k in ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable input")
+    )
+
+
+def _is_virtual_mic_capture_name(name: str) -> bool:
+    low = (name or "").lower()
+    if not low or _is_hifi_cable_name(low):
+        return False
+    return any(
+        k in low for k in ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable output")
+    )
+
+
 def isolate_kokoromicro_sessions() -> int:
     """Unmute virtual-mic endpoints and mute all non-ZhanulVoice sessions on them.
 
@@ -59,11 +82,8 @@ def isolate_kokoromicro_sessions() -> int:
                     device_state=DEVICE_STATE.ACTIVE.value,
                 )
                 for d in devs:
-                    name = (getattr(d, "FriendlyName", "") or "").lower()
-                    is_vmic = any(
-                        k in name
-                        for k in ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable input")
-                    )
+                    name = getattr(d, "FriendlyName", "") or ""
+                    is_vmic = _is_virtual_mic_render_name(name)
                     raw = getattr(d, "_dev", d)
                     if is_vmic:
                         epv = None
@@ -110,11 +130,8 @@ def isolate_kokoromicro_sessions() -> int:
                     device_state=DEVICE_STATE.ACTIVE.value,
                 )
                 for d in cap_devs:
-                    name = (getattr(d, "FriendlyName", "") or "").lower()
-                    if not any(
-                        k in name
-                        for k in ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable output")
-                    ):
+                    name = getattr(d, "FriendlyName", "") or ""
+                    if not _is_virtual_mic_capture_name(name):
                         continue
                     raw = getattr(d, "_dev", d)
                     epv = None
@@ -173,15 +190,9 @@ def _guard_virtual_mic_unity_volume() -> bool:
             comtypes.CoInitialize()
             devs = cap_devs = epv = mgr = enum = ctl = sav = None
             try:
-                for flow, pats in (
-                    (
-                        EDataFlow.eRender.value,
-                        ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable input"),
-                    ),
-                    (
-                        EDataFlow.eCapture.value,
-                        ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable output"),
-                    ),
+                for flow, matcher in (
+                    (EDataFlow.eRender.value, _is_virtual_mic_render_name),
+                    (EDataFlow.eCapture.value, _is_virtual_mic_capture_name),
                 ):
                     col = AudioUtilities.GetAllDevices(
                         data_flow=flow,
@@ -192,8 +203,8 @@ def _guard_virtual_mic_unity_volume() -> bool:
                     else:
                         cap_devs = col
                     for d in col:
-                        name = (getattr(d, "FriendlyName", "") or "").lower()
-                        if not any(k in name for k in pats):
+                        name = getattr(d, "FriendlyName", "") or ""
+                        if not matcher(name):
                             continue
                         raw = getattr(d, "_dev", d)
                         epv = None
@@ -497,10 +508,14 @@ def _find_virtual_mic_capture_index() -> Optional[int]:
         inputs = list_input_devices()
         for pattern in ("zhanulmicro", "kokoromicro", "cable output", "vb-audio virtual cable"):
             for d in inputs:
+                if _is_hifi_cable_name(d.name):
+                    continue
                 if pattern in d.name.lower() and "wasapi" in d.hostapi_name.lower():
                     return d.index
         for pattern in ("zhanulmicro", "kokoromicro", "cable output", "vb-audio virtual cable"):
             for d in inputs:
+                if _is_hifi_cable_name(d.name):
+                    continue
                 if pattern in d.name.lower():
                     return d.index
     except Exception:
@@ -693,6 +708,8 @@ def detect_virtual_mic_status() -> Tuple[bool, Optional[AudioDeviceInfo], Option
     playback_target: Optional[AudioDeviceInfo] = None
     for pattern in ("zhanulmicro", "kokoromicro", "cable input", "vb-audio virtual cable"):
         for d in outputs:
+            if _is_hifi_cable_name(d.name):
+                continue
             if pattern in d.name.lower():
                 playback_target = d
                 break
@@ -702,6 +719,8 @@ def detect_virtual_mic_status() -> Tuple[bool, Optional[AudioDeviceInfo], Option
     capture_name: Optional[str] = None
     for pattern in ("zhanulmicro", "kokoromicro", "cable output", "vb-audio virtual cable"):
         for d in inputs:
+            if _is_hifi_cable_name(d.name):
+                continue
             if pattern in d.name.lower():
                 capture_name = d.name
                 break

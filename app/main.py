@@ -8,9 +8,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 # Set polite non-spinning OpenMP & beartype-free PocketTTS BEFORE torch/onnxruntime load.
 # Prevents 200ms Intel OpenMP busy-spin stalls when gaming alongside CPU TTS.
@@ -1169,6 +1170,9 @@ class KokoroMainWindow(QMainWindow):
         self._speech_queue: "queue.Queue[Optional[tuple[int, str, str]]]" = queue.Queue()
         self._playback_queue: "queue.Queue[Optional[tuple[int, str, str, queue.Queue]]]" = queue.Queue()
         self._active_chunk_q: Optional["queue.Queue"] = None
+        self._fx_phrase_cache: "OrderedDict[tuple, Tuple[np.ndarray, int]]" = OrderedDict()
+        self._fx_phrase_cache_lock = threading.Lock()
+        self._fx_phrase_cache_max: int = 48
         self._utterance_gen: int = 0
         self._gen_lock = threading.Lock()
         self._shutdown = False
@@ -1288,7 +1292,7 @@ class KokoroMainWindow(QMainWindow):
 
         # Defer heavy background model/audio/window loaders until AFTER window.show() paints & accepts focus!
         self._bg_started: bool = False
-        QTimer.singleShot(450, self._start_deferred_bg_tasks)
+        QTimer.singleShot(40, self._start_deferred_bg_tasks)
 
         # Start Steam Chat & Global Hotkey watcher
         self.watcher = SteamChatWatcher(
@@ -1321,10 +1325,6 @@ class KokoroMainWindow(QMainWindow):
             threading.Thread(target=_worker, daemon=True).start()
 
         QTimer.singleShot(800, _run_isolate_once)
-        self._isolate_timer = QTimer(self)
-        self._isolate_timer.setInterval(12000)
-        self._isolate_timer.timeout.connect(_run_isolate_once)
-        self._isolate_timer.start()
 
         # Periodic UI sync for bg playback & stop-button availability
         self._bg_ui_timer = QTimer(self)
@@ -4454,6 +4454,7 @@ class KokoroMainWindow(QMainWindow):
 
         removed = PocketRuEngine.delete_all_cloned_voices()
         self.pocket_engine.clear_voice_cache()
+        self._clear_fx_phrase_cache()
         self.qwen_06b_engine._prompt_cache.clear()
         self.qwen_engine._prompt_cache.clear()
         self._refresh_models_ui()
@@ -4926,20 +4927,40 @@ class KokoroMainWindow(QMainWindow):
                     True, 100, tr("status_model_dl_err", err=err), "warn", "hide"
                 )
 
+    def _clear_fx_phrase_cache(self) -> None:
+        with self._fx_phrase_cache_lock:
+            self._fx_phrase_cache.clear()
+
+    def _schedule_engine_unload(self, engine_id: str, eng) -> None:
+        def _worker() -> None:
+            lock = getattr(eng, "_lock", None)
+            if lock is not None:
+                with lock:
+                    if self.config.engine_id == engine_id:
+                        return
+                    if eng.is_ready:
+                        eng.unload()
+            else:
+                if self.config.engine_id != engine_id and eng.is_ready:
+                    eng.unload()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _commit_engine_switch(self, prev_id: str, new_id: str) -> None:
         self.config.engine_id = new_id
         self.engine = self._active_engine()
         # Automatically free GPU VRAM & System RAM when leaving previous TTS engine
+        # (re-checks active engine_id under eng._lock so rapid A -> B -> A never unloads A)
         if prev_id == "qwen3_tts" and new_id != "qwen3_tts" and self.qwen_engine.is_ready:
-            threading.Thread(target=self.qwen_engine.unload, daemon=True).start()
+            self._schedule_engine_unload("qwen3_tts", self.qwen_engine)
         if prev_id == "qwen3_tts_06b" and new_id != "qwen3_tts_06b" and self.qwen_06b_engine.is_ready:
-            threading.Thread(target=self.qwen_06b_engine.unload, daemon=True).start()
+            self._schedule_engine_unload("qwen3_tts_06b", self.qwen_06b_engine)
         if prev_id == "pocket_tts" and new_id != "pocket_tts" and self.pocket_engine.is_ready:
-            threading.Thread(target=self.pocket_engine.unload, daemon=True).start()
+            self._schedule_engine_unload("pocket_tts", self.pocket_engine)
         if prev_id == "kokoro_ru" and new_id != "kokoro_ru" and self.kokoro_engine.is_ready:
-            threading.Thread(target=self.kokoro_engine.unload, daemon=True).start()
+            self._schedule_engine_unload("kokoro_ru", self.kokoro_engine)
         if prev_id == "piper_onnx" and new_id != "piper_onnx":
-            threading.Thread(target=self.piper_engine.unload, daemon=True).start()
+            self._schedule_engine_unload("piper_onnx", self.piper_engine)
         self._refresh_models_ui()
         self.config.save()
 
@@ -5212,19 +5233,20 @@ class KokoroMainWindow(QMainWindow):
         if self._shutdown or self._bg_started:
             return
         self._bg_started = True
+        self._loader_thread = threading.Thread(target=self._load_engine_bg, daemon=True)
+        self._loader_thread.start()
         self._refresh_loopback_windows()
         self._restore_saved_bg_audio()
         self._restore_saved_soundboard()
-        self._loader_thread = threading.Thread(target=self._load_engine_bg, daemon=True)
-        self._loader_thread.start()
         # Quietly check if an NVIDIA GPU is present without CUDA runtime installed yet (skips if already ready!)
         threading.Thread(target=self._check_nvidia_cuda_bg, daemon=True).start()
 
     def _load_engine_bg(self) -> None:
-        # Lower thread priority on Windows so heavy model imports never starve the Qt GUI event loop
+        # Lower thread priority only when a game is running so startup loads at full speed
         try:
-            k32 = ctypes.windll.kernel32
-            k32.SetThreadPriority(k32.GetCurrentThread(), -1)  # THREAD_PRIORITY_BELOW_NORMAL
+            if self.cpu_scheduler.get_allocation(refresh=False).active_game_name:
+                k32 = ctypes.windll.kernel32
+                k32.SetThreadPriority(k32.GetCurrentThread(), -1)  # THREAD_PRIORITY_BELOW_NORMAL
         except Exception:
             pass
         try:
@@ -5470,12 +5492,38 @@ class KokoroMainWindow(QMainWindow):
                 need_speed_fx = abs(speed - 1.0) >= 0.04
                 eng_provider = getattr(eng, "active_provider", "CPU")
 
+                cancel_fn = lambda g=gen: self._is_cancelled(g)
                 with self.cpu_scheduler.inference_guard(provider=eng_provider):
                     if eng is self.pocket_engine and (need_fx or need_speed_fx):
+                        fx_key = None
+                        if len(text) <= 120:
+                            fx_key = (
+                                eng.engine_id,
+                                text.strip(),
+                                voice,
+                                int(round(speed * 100)),
+                                int(round(pitch * 100)),
+                                int(round(brightness * 100)),
+                                int(round(temperature * 100)),
+                                bool(ignore_urls),
+                                bool(expand_slang),
+                            )
+                            with self._fx_phrase_cache_lock:
+                                cached_fx = self._fx_phrase_cache.get(fx_key)
+                                if cached_fx is not None:
+                                    self._fx_phrase_cache.move_to_end(fx_key)
+                            if cached_fx is not None:
+                                if not self._is_cancelled(gen):
+                                    chunk_q.put(cached_fx)
+                                continue
+
                         # Stream PocketTTS at speed=1.0 and run one fused vectorized StreamingVoiceFx
                         # pass (eliminates full-sentence buffering AND double phase-vocoder cost!).
                         fx_pipe: Optional[StreamingVoiceFx] = None
                         sr_out = 24000
+                        fx_cache_parts: list[np.ndarray] = []
+                        fx_cache_len = 0
+                        fx_cache_ok = fx_key is not None
                         for wav, sr in eng.synthesize_stream(
                             text,
                             voice=voice,
@@ -5483,6 +5531,7 @@ class KokoroMainWindow(QMainWindow):
                             ignore_urls=ignore_urls,
                             expand_slang=expand_slang,
                             temperature=temperature,
+                            cancel_check=cancel_fn,
                         ):
                             if self._is_cancelled(gen):
                                 break
@@ -5499,21 +5548,46 @@ class KokoroMainWindow(QMainWindow):
                             for out_pkt in fx_pipe.push(wav):
                                 if self._is_cancelled(gen):
                                     break
+                                if fx_cache_ok:
+                                    fx_cache_len += out_pkt.size
+                                    if fx_cache_len <= int(sr_out * 6.0):
+                                        fx_cache_parts.append(out_pkt)
+                                    else:
+                                        fx_cache_ok = False
+                                        fx_cache_parts.clear()
                                 chunk_q.put((out_pkt, sr_out))
                         if fx_pipe is not None and not self._is_cancelled(gen):
                             for out_pkt in fx_pipe.flush():
                                 if self._is_cancelled(gen):
                                     break
+                                if fx_cache_ok:
+                                    fx_cache_len += out_pkt.size
+                                    if fx_cache_len <= int(sr_out * 6.0):
+                                        fx_cache_parts.append(out_pkt)
+                                    else:
+                                        fx_cache_ok = False
+                                        fx_cache_parts.clear()
                                 chunk_q.put((out_pkt, sr_out))
+                        if fx_cache_ok and fx_cache_parts and not self._is_cancelled(gen):
+                            merged_fx = np.concatenate(fx_cache_parts).astype(
+                                np.float32, copy=False
+                            )
+                            with self._fx_phrase_cache_lock:
+                                self._fx_phrase_cache[fx_key] = (merged_fx, sr_out)
+                                self._fx_phrase_cache.move_to_end(fx_key)
+                                while len(self._fx_phrase_cache) > self._fx_phrase_cache_max:
+                                    self._fx_phrase_cache.popitem(last=False)
                     else:
-                        for wav, sr in eng.synthesize_stream(
-                            text,
+                        stream_kwargs = dict(
                             voice=voice,
                             speed=speed,
                             ignore_urls=ignore_urls,
                             expand_slang=expand_slang,
                             temperature=temperature,
-                        ):
+                        )
+                        if eng is self.pocket_engine:
+                            stream_kwargs["cancel_check"] = cancel_fn
+                        for wav, sr in eng.synthesize_stream(text, **stream_kwargs):
                             if self._is_cancelled(gen):
                                 break
                             if wav.size == 0:
@@ -5709,14 +5783,41 @@ class KokoroMainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._force_quit = True
-        self._shutdown = True
+        with self._gen_lock:
+            self._shutdown = True
+            self._utterance_gen += 1
+            self._drain_queue()
         self._cuda_cancel_event.set()
-        for tname in ("_save_timer", "_qss_debounce_timer", "_isolate_timer", "_bg_ui_timer", "_eq_timer", "_cpu_ui_timer"):
+        for tname in ("_save_timer", "_qss_debounce_timer", "_bg_ui_timer", "_eq_timer", "_cpu_ui_timer"):
             tmr = getattr(self, tname, None)
             if tmr is not None and tmr.isActive():
                 tmr.stop()
                 if tname == "_save_timer":
                     self.config.save()
+        if hasattr(self, "router"):
+            self.router.stop()
+        self._speech_queue.put(None)
+        self._playback_queue.put(None)
+        synth_t = getattr(self, "_synth_thread", None)
+        if synth_t is not None and synth_t.is_alive():
+            synth_t.join(timeout=1.5)
+        play_t = getattr(self, "_playback_thread", None)
+        if play_t is not None and play_t.is_alive():
+            play_t.join(timeout=1.5)
+        if synth_t is None or not synth_t.is_alive():
+            for eng in (
+                self.pocket_engine,
+                self.qwen_engine,
+                self.qwen_06b_engine,
+                self.kokoro_engine,
+                self.piper_engine,
+            ):
+                try:
+                    if eng.is_ready:
+                        eng.unload()
+                except Exception:
+                    pass
+        self._clear_fx_phrase_cache()
         if hasattr(self, "cpu_scheduler"):
             self.cpu_scheduler.shutdown()
         if hasattr(self, "quick_overlay"):
@@ -5725,9 +5826,6 @@ class KokoroMainWindow(QMainWindow):
         if hasattr(self, "watcher"):
             self.watcher.stop()
         self.router.shutdown()
-        self._drain_queue()
-        self._speech_queue.put(None)
-        self._playback_queue.put(None)
         if hasattr(self, "tray"):
             self.tray.hide()
         QApplication.quit()
@@ -5921,6 +6019,12 @@ def main() -> None:
         sys.exit(0)
 
     _boot_cfg = AppConfig.load()
+    if _boot_cfg.engine_id == "pocket_tts" and is_model_installed("pocket_tts"):
+        threading.Thread(
+            target=PocketRuEngine.preload_imports,
+            name="PocketBootPreload",
+            daemon=True,
+        ).start()
     apply_smooth_app_font(app, pixel_size=int(_boot_cfg.ui_font_size))
     set_language(_boot_cfg.ui_language)
     _boot_tokens = resolve_theme_tokens(

@@ -515,7 +515,7 @@ class KokoroRuEngine:
 
     def __init__(self, models_dir: Path = MODELS_DIR):
         self.models_dir = Path(models_dir)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._g2p = None
         self._vocab: Dict[str, int] = {}
         self._sessions: Dict[str, ort.InferenceSession] = {}

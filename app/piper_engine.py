@@ -33,7 +33,7 @@ class PiperOnnxEngine:
     def __init__(self, models_dir: Path = PIPER_MODELS_DIR):
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._sessions: Dict[str, ort.InferenceSession] = {}
         self._configs: Dict[str, dict] = {}
         self._espeak_backends: Dict[str, object] = {}

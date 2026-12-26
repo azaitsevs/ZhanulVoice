@@ -45,6 +45,124 @@ _PREFIX_YO_STRESS = re.compile(r"\+([ёЁ])")
 _SUFFIX_YO_STRESS = re.compile(rf"([ёЁ]){COMBINING_ACUTE}")
 _MANUAL_STRESS_SKIP_REGEX = rf"(?iu:(?<![а-яё])[а-яё]+{COMBINING_ACUTE}[а-яё]*(?![а-яё]))"
 _RUACCENT_SKIP_REGEX = r"[^\w\s]"
+_FAST_IMPORT_LOCK = threading.Lock()
+
+
+def _lazy_convert_audio(wav, from_rate, to_rate, to_channels):
+    """Drop-in replacement for pocket_tts.data.audio_utils.convert_audio without eager scipy import."""
+    import torch
+
+    if from_rate != to_rate:
+        wav_np = wav.detach().cpu().numpy()
+        try:
+            import soxr
+
+            if wav_np.ndim == 2:
+                res = soxr.resample(wav_np.T, int(from_rate), int(to_rate), quality="HQ").T
+            else:
+                res = soxr.resample(wav_np, int(from_rate), int(to_rate), quality="HQ")
+        except Exception:
+            import math
+            from scipy.signal import resample_poly
+
+            g = math.gcd(int(from_rate), int(to_rate))
+            res = resample_poly(wav_np, int(to_rate) // g, int(from_rate) // g, axis=-1)
+        wav = torch.from_numpy(np.asarray(res, dtype=np.float32)).to(wav.device).to(wav.dtype)
+    assert wav.shape[-2] == to_channels
+    return wav
+
+
+def _import_pocket_tts_fast():
+    """Import pocket_tts.TTSModel skipping ~3s of unused torch._dynamo and scipy.signal imports."""
+    with _FAST_IMPORT_LOCK:
+        import sys
+        import types
+
+        os.environ.setdefault("POCKET_TTS_NO_BEARTYPE", "1")
+        import torch
+
+        if "pocket_tts.data.audio_utils" not in sys.modules:
+            au_mod = types.ModuleType("pocket_tts.data.audio_utils")
+            au_mod.convert_audio = _lazy_convert_audio
+            sys.modules["pocket_tts.data.audio_utils"] = au_mod
+
+        compiler_mod = getattr(torch, "compiler", None)
+        orig_disable = getattr(compiler_mod, "disable", None)
+        if compiler_mod is not None and orig_disable is not None:
+            compiler_mod.disable = (
+                lambda fn=None, *a, **kw: fn if fn is not None else (lambda f: f)
+            )
+        try:
+            from pocket_tts import TTSModel
+        finally:
+            if compiler_mod is not None and orig_disable is not None:
+                compiler_mod.disable = orig_disable
+        return TTSModel
+
+
+def _load_pocket_model_fast(
+    TTSModel,
+    yaml_path: Path,
+    weights_file: Path,
+    device: str,
+    temp: float = 0.5,
+    eos_threshold: float = -1.0,
+):
+    """Construct PocketTTS skipping dummy nn.init RNG fills and assigning safetensors zero-copy."""
+    try:
+        import torch
+        import safetensors.torch
+        from pocket_tts.models.tts_model import build_mimi, stamp_state_names
+        from pocket_tts.utils.config import load_config
+
+        cfg = load_config(str(yaml_path))
+        init_names = (
+            "kaiming_uniform_",
+            "kaiming_normal_",
+            "uniform_",
+            "normal_",
+            "xavier_uniform_",
+            "xavier_normal_",
+            "trunc_normal_",
+        )
+        saved_inits = {
+            n: getattr(torch.nn.init, n)
+            for n in init_names
+            if hasattr(torch.nn.init, n)
+        }
+        noop_init = lambda t, *a, **kw: t
+        try:
+            for n in saved_inits:
+                setattr(torch.nn.init, n, noop_init)
+            model = TTSModel._from_pydantic_config(
+                cfg, temp, 1, None, eos_threshold, origin=Path(yaml_path)
+            )
+            model.flow_lm.speaker_proj_weight = torch.nn.Parameter(
+                torch.empty(
+                    (
+                        cfg.flow_lm.transformer.d_model,
+                        cfg.mimi.inner_dim or cfg.mimi.seanet.dimension,
+                    ),
+                    dtype=torch.float32,
+                )
+            )
+            model.mimi = build_mimi(cfg.mimi)
+        finally:
+            for n, fn in saved_inits.items():
+                setattr(torch.nn.init, n, fn)
+
+        sd = safetensors.torch.load_file(str(weights_file), device=device)
+        model.load_state_dict(sd, strict=True, assign=True)
+        model.to(device)
+        model.mimi.eval()
+        model.eval()
+        stamp_state_names(model)
+        return model
+    except Exception as exc:
+        print(f"[PocketRuEngine] Fast load fallback to stock load_model: {exc}")
+        return TTSModel.load_model(
+            config=yaml_path, temp=temp, eos_threshold=eos_threshold
+        ).to(device)
 
 
 def _to_model_stress(text: str) -> str:
@@ -418,6 +536,14 @@ class PocketRuEngine:
         cache_key = f"{voice_key}:{mtime_ns}"
         return voice_key, path, mtime_ns, cache_key
 
+    @staticmethod
+    def preload_imports() -> None:
+        """Warm up torch + pocket_tts imports on a background thread during Qt startup."""
+        try:
+            _import_pocket_tts_fast()
+        except Exception:
+            pass
+
     def load(
         self,
         progress_cb: Optional[Callable[[str], None]] = None,
@@ -436,10 +562,8 @@ class PocketRuEngine:
                 progress_cb("Загрузка xVibePocketTTS (PyTorch)...")
 
             import torch
-            # Disable pocket_tts beartype runtime type-checking via its native env switch
-            # (cuts import ~18% and 4T TTFA ~14% with identical audio output).
-            os.environ.setdefault("POCKET_TTS_NO_BEARTYPE", "1")
-            from pocket_tts import TTSModel
+            # Disable pocket_tts beartype runtime type-checking & skip eager dynamo/scipy imports
+            TTSModel = _import_pocket_tts_fast()
 
             yaml_path = _write_local_yaml(self.models_dir, POCKET_CONFIG_PATH)
             device = (
@@ -452,9 +576,14 @@ class PocketRuEngine:
                 alloc = sched.get_allocation(refresh=sched.is_active)
                 # pocket_tts sets torch.set_num_threads(1) at import; restore optimal 3T sweet spot
                 sched.set_torch_threads_override(min(3, max(2, alloc.num_threads)))
-            self._model = TTSModel.load_model(
-                config=yaml_path, temp=0.5, eos_threshold=-1.0
-            ).to(device)
+            self._model = _load_pocket_model_fast(
+                TTSModel,
+                yaml_path=yaml_path,
+                weights_file=self.models_dir / "model" / "model.safetensors",
+                device=device,
+                temp=0.5,
+                eos_threshold=-1.0,
+            )
             self._model.eval()
             self._build_fast_runner(device)
             self.active_provider = "GPU CUDA" if device == "cuda" else "CPU"
@@ -636,9 +765,16 @@ class PocketRuEngine:
         ignore_urls: bool = True,
         expand_slang: bool = False,
         temperature: float = 0.45,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Iterator[Tuple[np.ndarray, int]]:
         if not self._ready:
             self.load()
+
+        def _cancelled() -> bool:
+            return cancel_check is not None and bool(cancel_check())
+
+        if _cancelled():
+            return
 
         clean = preprocess_text(
             text, ignore_urls=ignore_urls, expand_slang=expand_slang
@@ -652,6 +788,8 @@ class PocketRuEngine:
         text_segments = _split_chunks(clean, max_chars=220)
 
         with self._lock:
+            if _cancelled():
+                return
             # Apply live temperature without reloading the model!
             self._model.temp = temp_val
             voice_cache_key, state, voice_hm = self._get_voice_state_and_hm(voice)
@@ -666,6 +804,12 @@ class PocketRuEngine:
                 self._phrase_cache.move_to_end(phrase_key)
                 yield cached, SAMPLE_RATE
                 return
+
+            from app.pocket_fast import SAFE_MAX_TOKENS_PER_CHUNK, split_text_for_pocket
+
+            tok = self._model.flow_lm.conditioner.tokenizer
+            pad_short = self._model.pad_with_spaces_for_short_inputs
+            rm_semi = self._model.remove_semicolons
 
             need_fx_whole = abs(speed_val - 1.0) >= 0.04
             use_fast = (
@@ -689,47 +833,10 @@ class PocketRuEngine:
                     should_cache = False
                     cached_parts.clear()
 
-            for seg in text_segments:
-                prepared = self._prepare_russian_text(seg)
-                # Pad with spaces ONLY for ultra-short 1-word phrases (<= 5 letters like "щас"/"чё")
-                # so normal phrases keep 100% original silky flow!
-                letters_only = re.sub(r"[^а-яА-ЯёЁa-zA-Z]", "", seg)
-                if len(letters_only) <= 5:
-                    prepared = "    " + prepared
-
-                if need_fx_whole:
-                    # When time-stretching speed, process each sentence as a whole to avoid seam clicks
-                    all_chunks: List[np.ndarray] = []
-                    stream_iter = None
-                    if use_fast:
-                        try:
-                            for chunk_tensor in self._fast_runner.generate_audio_stream(
-                                voice_hm, prepared
-                            ):
-                                arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
-                                if arr.ndim == 1 and arr.size > 0:
-                                    all_chunks.append(arr)
-                            stream_iter = True
-                        except Exception as exc:
-                            if all_chunks:
-                                raise
-                            print(f"[PocketRuEngine] Fast runner fallback (fx): {exc}")
-                            stream_iter = None
-                    if stream_iter is None:
-                        for chunk_tensor in self._model.generate_audio_stream(
-                            state, prepared, copy_state=True
-                        ):
-                            arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
-                            if arr.ndim == 1 and arr.size > 0:
-                                all_chunks.append(arr)
-                    if all_chunks:
-                        full = np.concatenate(all_chunks)
-                        full = _phase_vocoder_stretch(full, rate=speed_val)
-                        out_pkt = normalize_voice_level(full)
-                        _record(out_pkt)
-                        yield out_pkt, SAMPLE_RATE
-                    continue
-
+            leveler: Optional[StreamingLeveler] = None
+            if not need_fx_whole:
+                # Single StreamingLeveler across all segments & token-safe sub-chunks
+                # so loudness gain never resets mid-sentence on long unpunctuated text.
                 leveler = StreamingLeveler(
                     SAMPLE_RATE,
                     target_rms=0.14,
@@ -738,67 +845,135 @@ class PocketRuEngine:
                     max_gain=3.6,
                 )
 
-                if use_fast:
-                    yielded_any = False
-                    try:
-                        # Fast runner yields a full 80 ms frame on chunk 1 (4x WASAPI blocks),
-                        # then batches [2, 4, 6] frames — zero redundant 180 ms delay needed!
-                        for chunk_tensor in self._fast_runner.generate_audio_stream(
-                            voice_hm, prepared
-                        ):
-                            arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
-                            if arr.ndim != 1 or arr.size == 0:
-                                continue
-                            pkt = leveler.process(arr)
-                            yielded_any = True
-                            _record(pkt)
-                            yield pkt, SAMPLE_RATE
-                        if leveler.calibrated:
-                            self._voice_stream_gain[voice_cache_key] = leveler.gain
-                        continue
-                    except Exception as exc:
-                        if yielded_any:
-                            raise
-                        print(f"[PocketRuEngine] Fast runner fallback: {exc}")
+            for seg in text_segments:
+                if _cancelled():
+                    return
+                prepared = self._prepare_russian_text(seg)
+                # Pad with spaces ONLY for ultra-short 1-word phrases (<= 5 letters like "щас"/"чё")
+                # so normal phrases keep 100% original silky flow!
+                letters_only = re.sub(r"[^а-яА-ЯёЁa-zA-Z]", "", seg)
+                if len(letters_only) <= 5:
+                    prepared = "    " + prepared
 
-                # Stock fallback streaming (with small 0.18s initial buffer for smooth playback)
-                acc_chunks: List[np.ndarray] = []
-                acc_len = 0
-                first_sent = False
-                first_buf = int(SAMPLE_RATE * 0.18)
+                sub_chunks = split_text_for_pocket(
+                    tok,
+                    prepared,
+                    max_tokens=SAFE_MAX_TOKENS_PER_CHUNK,
+                    pad_with_spaces_for_short_inputs=pad_short,
+                    remove_semicolons=rm_semi,
+                )
+                if not sub_chunks:
+                    continue
 
-                for chunk_tensor in self._model.generate_audio_stream(
-                    state, prepared, copy_state=True
-                ):
-                    arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
-                    if arr.ndim != 1 or arr.size == 0:
-                        continue
-                    if not first_sent:
-                        acc_chunks.append(arr)
-                        acc_len += arr.size
-                        if acc_len >= first_buf:
-                            pkt = np.concatenate(acc_chunks).astype(np.float32)
-                            acc_chunks.clear()
-                            acc_len = 0
-                            first_sent = True
-                            out_pkt = leveler.process(pkt)
+                if need_fx_whole:
+                    # When time-stretching speed, process each sentence as a whole to avoid seam clicks
+                    all_chunks: List[np.ndarray] = []
+                    for sub_chunk in sub_chunks:
+                        if _cancelled():
+                            return
+                        before_len = len(all_chunks)
+                        stream_iter = None
+                        if use_fast:
+                            try:
+                                for chunk_tensor in self._fast_runner.generate_audio_stream(
+                                    voice_hm, sub_chunk, cancel_check=cancel_check
+                                ):
+                                    if _cancelled():
+                                        return
+                                    arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                                    if arr.ndim == 1 and arr.size > 0:
+                                        all_chunks.append(arr)
+                                stream_iter = True
+                            except Exception as exc:
+                                if len(all_chunks) > before_len:
+                                    raise
+                                print(f"[PocketRuEngine] Fast runner fallback (fx): {exc}")
+                                stream_iter = None
+                        if stream_iter is None:
+                            for chunk_tensor in self._model.generate_audio_stream(
+                                state, sub_chunk, copy_state=True
+                            ):
+                                if _cancelled():
+                                    return
+                                arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                                if arr.ndim == 1 and arr.size > 0:
+                                    all_chunks.append(arr)
+                    if all_chunks and not _cancelled():
+                        full = np.concatenate(all_chunks)
+                        full = _phase_vocoder_stretch(full, rate=speed_val)
+                        out_pkt = normalize_voice_level(full)
+                        _record(out_pkt)
+                        yield out_pkt, SAMPLE_RATE
+                    continue
+
+                assert leveler is not None
+                for sub_chunk in sub_chunks:
+                    if _cancelled():
+                        return
+                    if use_fast:
+                        yielded_any = False
+                        try:
+                            # Fast runner yields a full 80 ms frame on chunk 1 (4x WASAPI blocks),
+                            # then batches [2, 4, 6] frames — zero redundant 180 ms delay needed!
+                            for chunk_tensor in self._fast_runner.generate_audio_stream(
+                                voice_hm, sub_chunk, cancel_check=cancel_check
+                            ):
+                                if _cancelled():
+                                    return
+                                arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                                if arr.ndim != 1 or arr.size == 0:
+                                    continue
+                                pkt = leveler.process(arr)
+                                yielded_any = True
+                                _record(pkt)
+                                yield pkt, SAMPLE_RATE
+                            continue
+                        except Exception as exc:
+                            if yielded_any:
+                                raise
+                            print(f"[PocketRuEngine] Fast runner fallback: {exc}")
+
+                    # Stock fallback streaming (with small 0.18s initial buffer for smooth playback)
+                    acc_chunks: List[np.ndarray] = []
+                    acc_len = 0
+                    first_sent = False
+                    first_buf = int(SAMPLE_RATE * 0.18)
+
+                    for chunk_tensor in self._model.generate_audio_stream(
+                        state, sub_chunk, copy_state=True
+                    ):
+                        if _cancelled():
+                            return
+                        arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
+                        if arr.ndim != 1 or arr.size == 0:
+                            continue
+                        if not first_sent:
+                            acc_chunks.append(arr)
+                            acc_len += arr.size
+                            if acc_len >= first_buf:
+                                pkt = np.concatenate(acc_chunks).astype(np.float32)
+                                acc_chunks.clear()
+                                acc_len = 0
+                                first_sent = True
+                                out_pkt = leveler.process(pkt)
+                                _record(out_pkt)
+                                yield out_pkt, SAMPLE_RATE
+                        else:
+                            out_pkt = leveler.process(arr)
                             _record(out_pkt)
                             yield out_pkt, SAMPLE_RATE
-                    else:
-                        out_pkt = leveler.process(arr)
+
+                    if acc_chunks and not _cancelled():
+                        pkt = np.concatenate(acc_chunks).astype(np.float32)
+                        out_pkt = leveler.process(pkt)
                         _record(out_pkt)
                         yield out_pkt, SAMPLE_RATE
 
-                if acc_chunks:
-                    pkt = np.concatenate(acc_chunks).astype(np.float32)
-                    out_pkt = leveler.process(pkt)
-                    _record(out_pkt)
-                    yield out_pkt, SAMPLE_RATE
-                if leveler.calibrated:
-                    self._voice_stream_gain[voice_cache_key] = leveler.gain
+            if leveler is not None and leveler.calibrated and not _cancelled():
+                self._voice_stream_gain[voice_cache_key] = leveler.gain
 
             # Store ONLY completely finished short phrases in RAM LRU cache (0 ms repeat playback)
-            if should_cache and cached_parts:
+            if should_cache and cached_parts and not _cancelled():
                 self._phrase_cache[phrase_key] = np.concatenate(cached_parts).astype(
                     np.float32, copy=False
                 )
