@@ -80,8 +80,6 @@ DEFAULT_PHRASES_BY_LANG: dict[str, list[str]] = {
     "sk": ["Ahoj!", "Áno", "Nie", "Počkaj chvíľku", "Vďaka", "Všetko super", "Hneď som späť", "Poďme na to!", "Chvíľku, píšem", "Zopakuj to prosím"],
 }
 
-ALL_DEFAULT_PHRASE_SETS: list[list[str]] = list(DEFAULT_PHRASES_BY_LANG.values())
-
 
 def get_default_phrases(code: str | None = None) -> list[str]:
     c = code or _CURRENT_LANG
@@ -90,7 +88,7 @@ def get_default_phrases(code: str | None = None) -> list[str]:
 
 def is_default_phrases_list(phrases: list[str]) -> bool:
     """Return True if user's quick phrases match any built-in language default list (untouched)."""
-    return any(phrases == preset for preset in ALL_DEFAULT_PHRASE_SETS)
+    return any(phrases == preset for preset in DEFAULT_PHRASES_BY_LANG.values())
 
 
 def get_language() -> str:
@@ -348,8 +346,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_download": "Скачать",
         "btn_cancel": "Отмена",
         "btn_later": "Позже",
-        "dlg_dl_err_title": "Ошибка скачивания модели",
-        "dlg_dl_err_body": "Не удалось скачать модель с официального источника HuggingFace:\n{err}",
         "dlg_no_clones": "Клонированных голосов пока нет — удалять нечего.",
         "dlg_del_clones_q": "Удалить все клонированные голоса ({count} шт.)?",
         "dlg_del_clones_info": "Будут удалены: {names}\n\nВстроенные голоса останутся на месте. Это действие нельзя отменить.",
@@ -646,8 +642,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_download": "Download",
         "btn_cancel": "Cancel",
         "btn_later": "Later",
-        "dlg_dl_err_title": "Model Download Error",
-        "dlg_dl_err_body": "Could not download the model from official HuggingFace repo:\n{err}",
         "dlg_no_clones": "No cloned voices found — nothing to delete.",
         "dlg_del_clones_q": "Delete all cloned voices ({count})?",
         "dlg_del_clones_info": "Will be deleted: {names}\n\nBuilt-in voices will be kept. This action cannot be undone.",
@@ -783,7 +777,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cpu_mode_reserve": "预留核心（游戏零卡顿）",
         "cpu_mode_eco": "游戏优先（最高 FPS）",
         "cpu_mode_off": "关闭（全部核心）",
-        "cpu_smart_tip": "自动检测空闲 CPU 核心（避开核心 0 和游戏线程，混合架构优先 E 核），降低合成线程优先级并关闭 ONNX 空转等待，保证游戏帧率与麦克风音频流畅。",
+        "cpu_smart_tip": "自动检测空闲 CPU 核心（避开核心 0 和游戏线程）。在高负载或「预留核心」模式下，自动分配 3 线程独立核心池（避开核心 0/1，优先级 +1），音频输出运行于 Windows MMCSS Pro Audio。",
     },
     "es": {
         "nav_overlay": "Overlay",

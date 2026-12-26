@@ -44,6 +44,54 @@ def _no_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 
+_REGISTERED_DLL_DIRS: set[str] = set()
+
+
+def register_cuda_dll_paths(extra_roots: tuple[Path, ...] = ()) -> None:
+    """Register CUDA DLL directories once in safe priority order (`torch/lib` BEFORE `nvidia/*/bin`)."""
+    if os.name != "nt":
+        return
+    roots: list[Path] = []
+    if CUDA_RUNTIME_DIR.is_dir():
+        roots.append(CUDA_RUNTIME_DIR)
+    for r in extra_roots:
+        if r and Path(r).is_dir():
+            roots.append(Path(r))
+    if not roots:
+        return
+
+    dll_dirs: list[Path] = []
+    for root in roots:
+        torch_lib = root / "torch" / "lib"
+        if torch_lib.is_dir():
+            dll_dirs.append(torch_lib)
+    for root in roots:
+        nv_root = root / "nvidia"
+        if nv_root.is_dir():
+            for bin_dir in sorted(nv_root.glob("*/bin")):
+                if bin_dir.is_dir():
+                    dll_dirs.append(bin_dir)
+    for root in roots:
+        ort_capi = root / "onnxruntime" / "capi"
+        if ort_capi.is_dir():
+            dll_dirs.append(ort_capi)
+
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    new_prefix: list[str] = []
+    for d in dll_dirs:
+        ds = str(d)
+        if ds not in _REGISTERED_DLL_DIRS:
+            _REGISTERED_DLL_DIRS.add(ds)
+            try:
+                os.add_dll_directory(ds)
+            except Exception:
+                pass
+        if ds not in path_parts and ds not in new_prefix:
+            new_prefix.append(ds)
+    if new_prefix:
+        os.environ["PATH"] = os.pathsep.join(new_prefix + path_parts)
+
+
 def register_external_cuda_runtime() -> bool:
     """Prepend `<VoiceModels>/.cuda_runtime` to sys.path & Windows DLL search path before ML imports.
 
@@ -58,41 +106,39 @@ def register_external_cuda_runtime() -> bool:
     if rt_str not in sys.path:
         sys.path.insert(0, rt_str)
 
-    if os.name == "nt":
-        dll_dirs: list[Path] = []
-        torch_lib = CUDA_RUNTIME_DIR / "torch" / "lib"
-        if torch_lib.is_dir():
-            dll_dirs.append(torch_lib)
-        nv_root = CUDA_RUNTIME_DIR / "nvidia"
-        if nv_root.is_dir():
-            for bin_dir in nv_root.glob("*/bin"):
-                if bin_dir.is_dir():
-                    dll_dirs.append(bin_dir)
-        ort_capi = CUDA_RUNTIME_DIR / "onnxruntime" / "capi"
-        if ort_capi.is_dir():
-            dll_dirs.append(ort_capi)
-
-        path_parts = os.environ.get("PATH", "").split(os.pathsep)
-        new_prefix: list[str] = []
-        seen: set[str] = set()
-        for d in dll_dirs:
-            ds = str(d)
-            if ds in seen:
-                continue
-            seen.add(ds)
-            try:
-                os.add_dll_directory(ds)
-            except Exception:
-                pass
-            if ds not in path_parts:
-                new_prefix.append(ds)
-        if new_prefix:
-            os.environ["PATH"] = os.pathsep.join(new_prefix + path_parts)
+    register_cuda_dll_paths()
     return True
 
 
 def detect_nvidia_gpu() -> Optional[str]:
-    """Return NVIDIA GPU model name if present, else None."""
+    """Return NVIDIA GPU model name if present, else None (fast Win32 registry lookup first)."""
+    if os.name == "nt":
+        try:
+            import winreg
+
+            class_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key) as root:
+                i = 0
+                while True:
+                    try:
+                        sub_name = winreg.EnumKey(root, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if not sub_name.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub_name) as sub:
+                            desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                            desc_str = str(desc or "").strip()
+                            if "nvidia" in desc_str.lower():
+                                return desc_str
+                    except OSError:
+                        continue
+            return None
+        except Exception:
+            pass
+
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -129,20 +175,26 @@ def detect_nvidia_gpu() -> Optional[str]:
 
 
 def _installed_dist_versions() -> dict[str, str]:
-    """Collect installed package names/versions across current Python env + `.cuda_runtime`."""
+    """Targeted lookup of CUDA-related packages across Python env + `.cuda_runtime`."""
+    target_names = ["torch"] + [dist_name for dist_name, _ in NVIDIA_ORT_PACKAGES]
     found: dict[str, str] = {}
     search_paths = list(sys.path)
     if CUDA_RUNTIME_DIR.is_dir():
         rt = str(CUDA_RUNTIME_DIR.resolve())
         if rt not in search_paths:
             search_paths.insert(0, rt)
-    try:
-        for dist in importlib_metadata.distributions(path=search_paths):
-            name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
-            if name and name not in found:
-                found[name] = dist.version or ""
-    except Exception:
-        pass
+    for pkg in target_names:
+        norm = pkg.lower().replace("_", "-")
+        try:
+            for dist in importlib_metadata.Distribution.discover(
+                name=pkg, path=search_paths
+            ):
+                ver = dist.version or ""
+                if ver:
+                    found[norm] = ver
+                    break
+        except Exception:
+            continue
     return found
 
 

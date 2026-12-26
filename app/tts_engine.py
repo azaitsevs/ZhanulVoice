@@ -9,6 +9,7 @@ import sys
 import threading
 from collections import OrderedDict
 from functools import lru_cache
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -16,6 +17,7 @@ import numpy as np
 
 from app.config import MODELS_DIR
 from app.cpu_scheduler import get_cpu_scheduler
+from app.voice_fx import normalize_voice_level
 
 if TYPE_CHECKING:
     import onnxruntime as ort
@@ -38,48 +40,16 @@ def _get_ort():
 
 
 def _register_nvidia_dll_paths() -> None:
-    """Expose torch/lib (highest precedence), nvidia/*/bin, and CUDA bin DLLs for Windows.
-
-    Keeping `torch/lib` ahead of `nvidia/cudnn/bin` prevents WinError 127 when switching
-    from ONNX Runtime GPU (Kokoro/Piper) to PyTorch CUDA (PocketTTS/Qwen3) in one session.
-    """
+    """Expose torch/lib (highest precedence), nvidia/*/bin, and CUDA bin DLLs via shared helper."""
     if os.name != "nt":
         return
-    torch_libs: List[Path] = []
-    nv_bins: List[Path] = []
-    cuda_bins: List[Path] = []
-    for sp in sys.path:
-        tlib = Path(sp) / "torch" / "lib"
-        if tlib.is_dir():
-            torch_libs.append(tlib)
-        nv_root = Path(sp) / "nvidia"
-        if nv_root.is_dir():
-            for bin_dir in sorted(nv_root.glob("*/bin")):
-                if bin_dir.is_dir():
-                    nv_bins.append(bin_dir)
-    cuda_path = os.environ.get("CUDA_PATH")
-    if cuda_path:
-        cbin = Path(cuda_path) / "bin"
-        if cbin.is_dir():
-            cuda_bins.append(cbin)
+    from app.runtime_setup import register_cuda_dll_paths
 
-    ordered = torch_libs + nv_bins + cuda_bins
-    path_parts = os.environ.get("PATH", "").split(os.pathsep)
-    new_prefix: List[str] = []
-    seen = set()
-    for d in ordered:
-        s = str(d)
-        if s in seen:
-            continue
-        seen.add(s)
-        try:
-            os.add_dll_directory(s)
-        except Exception:
-            pass
-        if s not in path_parts:
-            new_prefix.append(s)
-    if new_prefix:
-        os.environ["PATH"] = os.pathsep.join(new_prefix + path_parts)
+    extra = [Path(sp) for sp in sys.path if sp and Path(sp).is_dir()]
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path and Path(cuda_path).is_dir():
+        extra.append(Path(cuda_path))
+    register_cuda_dll_paths(tuple(extra))
 
 
 REPO_ID = "zaakirio/kokoro-ru"
@@ -522,6 +492,7 @@ class KokoroRuEngine:
         self._styles: Dict[str, np.ndarray] = {}
         self._cache: "OrderedDict[Tuple[str, str, int], np.ndarray]" = OrderedDict()
         self._cache_max = 64
+        self._voices_cache: Tuple[float, Dict[str, Dict[str, str]]] = (0.0, {})
         self._ready = False
         self._preferred_device: str = "gpu"
         self.active_provider: str = "CPU"
@@ -534,12 +505,15 @@ class KokoroRuEngine:
             self._preferred_device = dev
             self._sessions.clear()
             self.active_provider = "CPU" if dev == "cpu" else "GPU CUDA"
+            gc.collect()
 
     def unload(self) -> None:
         """Free Kokoro ONNX sessions and phrase cache from RAM / VRAM."""
         with self._lock:
             self._sessions.clear()
+            self._styles.clear()
             self._cache.clear()
+            self._voices_cache = (0.0, {})
             self._g2p = None
             self._ready = False
             gc.collect()
@@ -586,9 +560,8 @@ class KokoroRuEngine:
                 ],
             )
         else:
-            # All models are present locally — enforce 100% offline local mode
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            # All models are present locally; do not mutate process-global HF/Transformers env vars
+            pass
 
     def load(
         self,
@@ -666,11 +639,11 @@ class KokoroRuEngine:
             if progress_cb:
                 progress_cb("Загрузка нейросети Kokoro ONNX...")
 
-            # Load all built-in + custom .bin style packs and blended mixes
-            self.discover_voices()
-            self._load_all_styles()
-
+            # Load all built-in + custom .bin style packs and blended mixes once
             voices_map = self.discover_voices()
+            self._voices_cache = (time.monotonic(), voices_map)
+            self._load_all_styles(voices_map)
+
             init_v = initial_voice if initial_voice in voices_map else "dima"
             self._get_session(voices_map[init_v]["model_file"])
             self._ready = True
@@ -715,8 +688,18 @@ class KokoroRuEngine:
                     }
         return voices
 
-    def _load_all_styles(self) -> None:
+    def _get_voices_fast(self) -> Dict[str, Dict[str, str]]:
+        now = time.monotonic()
+        ts, cached = self._voices_cache
+        if cached and (now - ts) < 1.5:
+            return cached
         voices = self.discover_voices()
+        self._voices_cache = (now, voices)
+        return voices
+
+    def _load_all_styles(self, voices: Optional[Dict[str, Dict[str, str]]] = None) -> None:
+        if voices is None:
+            voices = self._get_voices_fast()
         # First load file-backed voicepacks
         for voice_key, meta in voices.items():
             if "voice_file" in meta:
@@ -785,16 +768,7 @@ class KokoroRuEngine:
         return self._sessions[rel_model_file]
 
     def _normalize_audio(self, combined: np.ndarray) -> np.ndarray:
-        if combined.size == 0:
-            return combined.astype(np.float32)
-        rms = float(np.sqrt(np.mean(combined ** 2)))
-        if rms > 1e-4:
-            gain = min(0.14 / rms, 4.0)
-            combined = combined * gain
-        peak = float(np.max(np.abs(combined)))
-        if peak > 0.95:
-            combined = combined * (0.95 / peak)
-        return combined.astype(np.float32)
+        return normalize_voice_level(combined)
 
     def _safe_g2p(self, chunk: str) -> str:
         """Run RUAccent + eSpeak G2P with automatic eSpeak-only fallback on ONNX errors."""
@@ -853,12 +827,15 @@ class KokoroRuEngine:
             if self._preferred_device == "cpu" or self.active_provider == "CPU":
                 self._sessions.clear()
 
-    def _synth_single_chunk(self, chunk: str, voice: str, speed_val: float) -> np.ndarray:
-        voices = self.discover_voices()
+    def _synth_single_chunk(
+        self, chunk: str, voice: str, speed_val: float, voices: Optional[Dict[str, Dict[str, str]]] = None
+    ) -> np.ndarray:
+        if voices is None:
+            voices = self._get_voices_fast()
         if voice not in voices:
             voice = "dima"
         if voice not in self._styles:
-            self._load_all_styles()
+            self._load_all_styles(voices)
         meta = voices[voice]
         model_file = meta["model_file"]
         sess = self._get_session(model_file)
@@ -903,7 +880,7 @@ class KokoroRuEngine:
         if not clean:
             return
 
-        voices = self.discover_voices()
+        voices = self._get_voices_fast()
         if voice not in voices:
             voice = "dima"
         speed_val = float(np.clip(speed, 0.5, 2.0))
@@ -920,7 +897,7 @@ class KokoroRuEngine:
         produced: List[np.ndarray] = []
         for chunk in chunks:
             with self._lock:
-                wav = self._synth_single_chunk(chunk, voice, speed_val)
+                wav = self._synth_single_chunk(chunk, voice, speed_val, voices=voices)
             if wav.size > 0:
                 produced.append(wav)
                 yield wav, SAMPLE_RATE
@@ -931,49 +908,3 @@ class KokoroRuEngine:
                 self._cache[cache_key] = produced[0]
                 while len(self._cache) > self._cache_max:
                     self._cache.popitem(last=False)
-
-    def prewarm_phrases(
-        self,
-        phrases: List[str],
-        voice: str = "dima",
-        speed: float = 1.0,
-        expand_slang: bool = False,
-    ) -> None:
-        """Pre-synthesize quick phrases into RAM cache so 1-click replies have 0ms latency."""
-        for p in phrases:
-            if not self._ready:
-                return
-            try:
-                for _ in self.synthesize_stream(
-                    p, voice=voice, speed=speed, expand_slang=expand_slang
-                ):
-                    pass
-            except Exception:
-                pass
-
-    def synthesize(
-        self,
-        text: str,
-        voice: str = "dima",
-        speed: float = 1.0,
-        ignore_urls: bool = True,
-        expand_slang: bool = False,
-    ) -> Tuple[np.ndarray, int]:
-        """Convert Russian text into float32 mono waveform at 24000 Hz."""
-        parts = [
-            wav
-            for wav, _ in self.synthesize_stream(
-                text, voice, speed, ignore_urls, expand_slang
-            )
-        ]
-        if not parts:
-            return np.zeros(0, dtype=np.float32), SAMPLE_RATE
-        if len(parts) == 1:
-            return parts[0], SAMPLE_RATE
-        pause = np.zeros(int(SAMPLE_RATE * 0.06), dtype=np.float32)
-        interleaved: List[np.ndarray] = []
-        for idx, part in enumerate(parts):
-            interleaved.append(part)
-            if idx < len(parts) - 1:
-                interleaved.append(pause)
-        return np.concatenate(interleaved).astype(np.float32), SAMPLE_RATE

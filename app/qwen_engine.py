@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import gc
 import re
 import threading
+import time
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -50,7 +52,8 @@ class Qwen3TtsEngine:
         POCKET_CLONED_DIR.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._model = None
-        self._prompt_cache: Dict[str, object] = {}
+        self._prompt_cache: "OrderedDict[str, object]" = OrderedDict()
+        self._voices_cache: Tuple[float, Dict[str, Dict[str, str]]] = (0.0, {})
         self._ready = False
         self._preferred_device: str = "gpu"
         self.active_provider: str = "GPU CUDA"
@@ -77,10 +80,16 @@ class Qwen3TtsEngine:
             else:
                 self.active_provider = "CPU" if dev == "cpu" else "GPU CUDA"
 
+    def clear_voice_cache(self) -> None:
+        with self._lock:
+            self._prompt_cache.clear()
+            self._voices_cache = (0.0, {})
+
     def unload(self) -> None:
         """Free ~4.3 GB GPU VRAM immediately when switching back to lighter engines."""
         with self._lock:
             self._prompt_cache.clear()
+            self._voices_cache = (0.0, {})
             if self._model is not None:
                 try:
                     del self._model
@@ -98,28 +107,45 @@ class Qwen3TtsEngine:
                 pass
 
     def discover_voices(self) -> Dict[str, Dict[str, str]]:
+        from app.i18n import tr
+
         POCKET_CLONED_DIR.mkdir(parents=True, exist_ok=True)
         self.voices_dir.mkdir(parents=True, exist_ok=True)
         voices: Dict[str, Dict[str, str]] = {}
+        allowed_exts = {".wav", ".mp3", ".ogg", ".flac"}
+        qwen_tag = tr("voice_tag_qwen_clone")
 
-        # Primary: shared cloned voices folder used by KokoroVoice Cloner
+        # Primary: shared cloned voices folder used by ZhanulVoice Cloner
         for folder in (POCKET_CLONED_DIR, self.voices_dir):
-            for ext in ("*.wav", "*.mp3", "*.ogg", "*.flac"):
-                for p in sorted(folder.glob(ext)):
-                    if p.name.startswith("."):
-                        continue
-                    key = f"clone:{p.stem}"
-                    if key in voices:
-                        continue
-                    txt_path = p.with_suffix(".txt")
-                    has_txt = txt_path.exists() and bool(txt_path.read_text(encoding="utf-8", errors="ignore").strip())
-                    from app.i18n import tr
-                    tag = "Qwen3 ICL" if has_txt else tr("voice_tag_qwen_clone")
-                    voices[key] = {
-                        "label": f"{p.stem} ({tag})",
-                        "path": str(p),
-                        "txt_path": str(txt_path) if has_txt else "",
-                    }
+            entries = sorted(
+                (p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in allowed_exts),
+                key=lambda x: x.name.lower(),
+            )
+            for p in entries:
+                key = f"clone:{p.stem}"
+                if key in voices:
+                    continue
+                txt_path = p.with_suffix(".txt")
+                has_txt = False
+                try:
+                    has_txt = txt_path.is_file() and txt_path.stat().st_size > 0
+                except OSError:
+                    has_txt = False
+                tag = "Qwen3 ICL" if has_txt else qwen_tag
+                voices[key] = {
+                    "label": f"{p.stem} ({tag})",
+                    "path": str(p),
+                    "txt_path": str(txt_path) if has_txt else "",
+                }
+        return voices
+
+    def _get_voices_fast(self) -> Dict[str, Dict[str, str]]:
+        now = time.monotonic()
+        ts, cached = self._voices_cache
+        if cached and (now - ts) < 1.5:
+            return cached
+        voices = self.discover_voices()
+        self._voices_cache = (now, voices)
         return voices
 
     def load(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
@@ -139,7 +165,7 @@ class Qwen3TtsEngine:
                 sched = get_cpu_scheduler()
                 if sched.is_active:
                     alloc = sched.get_allocation(refresh=True)
-                    torch.set_num_threads(alloc.num_threads)
+                    sched.set_torch_threads_override(alloc.num_threads)
             device_map = "cuda:0" if use_cuda else "cpu"
             # On AVX2 CPUs without native BF16 (mkldnn_bf16=False), bf16 was measured
             # 29.5x slower on prompt and >6x slower on generation vs fp32; keep fp32 on CPU.
@@ -166,12 +192,15 @@ class Qwen3TtsEngine:
                 progress_cb(f"{self.display_name} готов ({self.active_provider})!")
 
     def _get_clone_prompt(self, voice_key: str):
-        voices = self.discover_voices()
+        voices = self._get_voices_fast()
         if not voices:
             raise RuntimeError(
                 "Для Qwen3-TTS 1.7B Base нужен хотя бы один образец голоса (.wav).\n"
                 "Добавьте клон через «+ Клон голоса» или KokoroVoice Cloner!"
             )
+        if voice_key not in voices:
+            voices = self.discover_voices()
+            self._voices_cache = (time.monotonic(), voices)
         if voice_key not in voices:
             voice_key = next(iter(voices))
 
@@ -184,12 +213,13 @@ class Qwen3TtsEngine:
         cache_key = f"{voice_key}:{wav_mtime}:{txt_mtime}:{self.active_provider}"
 
         if cache_key in self._prompt_cache:
+            self._prompt_cache.move_to_end(cache_key)
             return self._prompt_cache[cache_key]
-        # Bounded prompt cache (max 8 entries) to prevent CUDA VRAM growth
+        # Bounded LRU prompt cache (max 8 entries) to prevent CUDA VRAM growth
         for old_k in [k for k in self._prompt_cache if k.startswith(f"{voice_key}:")]:
             self._prompt_cache.pop(old_k, None)
         while len(self._prompt_cache) >= 8:
-            self._prompt_cache.pop(next(iter(self._prompt_cache)), None)
+            self._prompt_cache.popitem(last=False)
         # Load audio cleanly as (mono_float32, sr) tuple so qwen_tts never needs ffmpeg/sox
         data, sr = sf.read(str(path), dtype="float32", always_2d=True)
         mono = np.mean(data, axis=1).astype(np.float32)

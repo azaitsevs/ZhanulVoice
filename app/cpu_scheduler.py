@@ -36,7 +36,6 @@ _THREAD_PRIORITY_ABOVE_NORMAL = 1
 _THREAD_PRIORITY_HIGHEST = 2
 
 _RELATION_PROCESSOR_CORE = 0
-_ERROR_INSUFFICIENT_BUFFER = 122
 
 # Foreground processes that are NOT games (desktop/browsers/editors/ZhanulVoice itself)
 _NON_GAME_EXES = {
@@ -110,7 +109,7 @@ class CpuTopology:
 
 @dataclass
 class CpuAllocation:
-    mode: str  # "auto" | "eco" | "off"
+    mode: str  # "auto" | "reserve" | "eco" | "off"
     logical_cores: List[int]
     affinity_mask: int
     num_threads: int
@@ -123,6 +122,7 @@ class CpuAllocation:
     timestamp: float = field(default_factory=time.monotonic)
     work_pool_mask: int = 0
     worker_priority: int = _THREAD_PRIORITY_BELOW_NORMAL
+    is_saturated: bool = False
 
 
 def detect_cpu_topology() -> CpuTopology:
@@ -205,45 +205,76 @@ def detect_cpu_topology() -> CpuTopology:
     )
 
 
+_USER32_TYPED = None
+_FG_PID_NAME_CACHE: Dict[int, str] = {}
+
+
+def _get_user32():
+    global _USER32_TYPED
+    if _USER32_TYPED is None and os.name == "nt":
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wt.HWND
+        u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wt.DWORD
+        u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u32.GetWindowRect.restype = wt.BOOL
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u32.GetSystemMetrics.restype = ctypes.c_int
+        _USER32_TYPED = u32
+    return _USER32_TYPED
+
+
 def _detect_foreground_heavy_app(own_pid: int) -> str:
     """Return foreground process name if a likely game / heavy 3D app is active, else ''."""
     if os.name != "nt":
         return ""
     try:
-        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        u32 = _get_user32()
+        if u32 is None:
+            return ""
+        hwnd = u32.GetForegroundWindow()
         if not hwnd:
             return ""
         pid = wt.DWORD(0)
-        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         fg_pid = int(pid.value)
         if fg_pid <= 4 or fg_pid == own_pid:
             return ""
-        proc = psutil.Process(fg_pid)
-        name = proc.name()
-        low = name.lower()
-        if low in _NON_GAME_EXES:
+        cached_name = _FG_PID_NAME_CACHE.get(fg_pid)
+        if cached_name is None:
+            proc = psutil.Process(fg_pid)
+            cached_name = proc.name()
+            if len(_FG_PID_NAME_CACHE) > 64:
+                _FG_PID_NAME_CACHE.clear()
+            _FG_PID_NAME_CACHE[fg_pid] = cached_name
+        else:
+            proc = None
+        if cached_name.lower() in _NON_GAME_EXES:
             return ""
-        # Fullscreen window OR high-RAM (>=600 MB) non-desktop app -> treat as active game / 3D app
         try:
-            rss_mb = proc.memory_info().rss / (1024 * 1024)
+            rss_mb = (
+                (proc if proc is not None else psutil.Process(fg_pid)).memory_info().rss
+                / (1024 * 1024)
+            )
         except Exception:
             rss_mb = 0.0
         rect = wt.RECT()
         is_fullscreen = False
-        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
             w = rect.right - rect.left
             h = rect.bottom - rect.top
-            sw = ctypes.windll.user32.GetSystemMetrics(0)
-            sh = ctypes.windll.user32.GetSystemMetrics(1)
+            sw = u32.GetSystemMetrics(0)
+            sh = u32.GetSystemMetrics(1)
             is_fullscreen = sw > 0 and sh > 0 and w >= sw - 8 and h >= sh - 8
         if (is_fullscreen and rss_mb >= 120.0) or rss_mb >= 600.0:
-            return PathStem(name)
+            return _path_stem(cached_name)
     except Exception:
         pass
     return ""
 
 
-def PathStem(filename: str) -> str:
+def _path_stem(filename: str) -> str:
     base = filename.rsplit(".", 1)[0] if "." in filename else filename
     return base[:24]
 
@@ -347,14 +378,16 @@ class SmartCpuScheduler:
         self.topology: CpuTopology = detect_cpu_topology()
         self._own_pid: int = os.getpid()
         self._lock = threading.RLock()
-        self._mode: str = "auto"  # "auto" | "eco" | "off"
+        self._mode: str = "auto"  # "auto" | "reserve" | "eco" | "off"
         self._compute_device: str = "gpu"  # "gpu" | "cpu"
         self._protected_tids: Set[int] = set()
+        self._applied_thread_state: Dict[int, Tuple[int, int]] = {}
         self._ema_loads: List[float] = [0.0] * self.topology.logical_count
         self._has_sample: bool = False
         self._active_game: str = ""
         self._last_alloc: Optional[CpuAllocation] = None
         self._stop_evt = threading.Event()
+        self._wake_evt = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
         self._last_torch_threads: int = 0
         self._in_inference: int = 0
@@ -401,18 +434,21 @@ class SmartCpuScheduler:
             should_monitor = self.is_active
             if should_monitor:
                 self._ensure_monitor_running()
+                self._wake_evt.set()
             else:
-                # Immediately restore full affinity & normal priority on all threads when turned off / GPU
+                self._wake_evt.set()
                 self._restore_all_compute_threads()
 
     def shutdown(self) -> None:
         self._stop_evt.set()
+        self._wake_evt.set()
         self._restore_all_compute_threads()
 
     def _ensure_monitor_running(self) -> None:
         if self._monitor_thread is not None and self._monitor_thread.is_alive():
             return
         self._stop_evt.clear()
+        self._wake_evt.clear()
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop,
             name="ZhanulCpuMonitor",
@@ -430,24 +466,29 @@ class SmartCpuScheduler:
             pass
 
         while not self._stop_evt.is_set():
-            if self.is_active:
-                prev_mask = self._last_alloc.affinity_mask if self._last_alloc else 0
-                prev_threads = self._last_alloc.num_threads if self._last_alloc else 0
-                self.sample_now()
-                with self._lock:
-                    cur = self._last_alloc
-                    in_inf = self._in_inference > 0
-                if (
-                    not in_inf
-                    and cur is not None
-                    and (cur.affinity_mask != prev_mask or cur.num_threads != prev_threads)
-                ):
-                    # Live migration only when idle: never clobber torch threads or affinity mid-synthesis!
-                    self._apply_torch_threads(cur.num_threads)
-                    self._apply_compute_affinity(cur)
-            # Poll every 1.5s while active on CPU; sleep lightly when idle on GPU
-            wait_sec = 1.5 if self.is_active else 3.0
-            self._stop_evt.wait(wait_sec)
+            if not self.is_active:
+                self._wake_evt.wait()
+                self._wake_evt.clear()
+                continue
+            prev = self._last_alloc
+            prev_key = (
+                (prev.work_pool_mask, prev.worker_priority, prev.num_threads)
+                if prev is not None
+                else (0, 0, 0)
+            )
+            self.sample_now()
+            with self._lock:
+                cur = self._last_alloc
+                in_inf = self._in_inference > 0
+            cur_key = (
+                (cur.work_pool_mask, cur.worker_priority, cur.num_threads)
+                if cur is not None
+                else (0, 0, 0)
+            )
+            if not in_inf and cur is not None and cur_key != prev_key:
+                self._apply_torch_threads(cur.num_threads)
+                self._apply_compute_affinity(cur)
+            self._stop_evt.wait(1.5)
 
     def sample_now(self) -> List[float]:
         """Take one non-blocking per-core CPU sample and update smoothed EMA loads."""
@@ -686,6 +727,7 @@ class SmartCpuScheduler:
             per_core_loads=loads,
             work_pool_mask=work_pool_mask,
             worker_priority=worker_priority,
+            is_saturated=saturated,
         )
 
     def get_allocation(self, *, refresh: bool = False) -> CpuAllocation:
@@ -761,12 +803,16 @@ class SmartCpuScheduler:
             return False
         try:
             tid = threading.get_native_id()
-            return _set_thread_affinity_and_priority(
+            ok = _set_thread_affinity_and_priority(
                 tid,
                 int(affinity_mask),
                 int(priority),
                 skip_high_priority=False,
             )
+            if ok:
+                with self._lock:
+                    self._applied_thread_state[int(tid)] = (int(affinity_mask), int(priority))
+            return ok
         except Exception:
             return False
 
@@ -778,33 +824,44 @@ class SmartCpuScheduler:
         """Pin current synthesis worker + native compute pool threads to the active game-safe pool."""
         if os.name != "nt":
             return
-        with self._lock:
-            protected = set(self._protected_tids)
         eff_mask = alloc.work_pool_mask or alloc.affinity_mask
         eff_prio = alloc.worker_priority
+        target = (int(eff_mask), int(eff_prio))
+        cur_tid = 0
 
-        # Always pin the active synthesis thread itself
         try:
-            cur_tid = threading.get_native_id()
-            _set_thread_affinity_and_priority(
-                cur_tid,
-                eff_mask,
-                eff_prio,
-                skip_high_priority=False,
-            )
+            cur_tid = int(threading.get_native_id())
+            with self._lock:
+                cur_prev = self._applied_thread_state.get(cur_tid)
+            if cur_prev != target:
+                if _set_thread_affinity_and_priority(
+                    cur_tid, eff_mask, eff_prio, skip_high_priority=False
+                ):
+                    with self._lock:
+                        self._applied_thread_state[cur_tid] = target
         except Exception:
             pass
 
-        # Pin OpenMP / ONNX Runtime worker threads while strictly skipping UI & Audio threads!
-        for tid in _list_own_thread_ids(self._own_pid):
-            if tid in protected:
+        with self._lock:
+            protected = set(self._protected_tids)
+            applied = dict(self._applied_thread_state)
+        tids = _list_own_thread_ids(self._own_pid)
+        live_set = set(tids)
+        updates: Dict[int, Tuple[int, int]] = {}
+        for tid in tids:
+            if tid == cur_tid or tid in protected:
                 continue
-            _set_thread_affinity_and_priority(
-                tid,
-                eff_mask,
-                eff_prio,
-                skip_high_priority=True,
-            )
+            if applied.get(tid) == target:
+                continue
+            if _set_thread_affinity_and_priority(
+                tid, eff_mask, eff_prio, skip_high_priority=True
+            ):
+                updates[tid] = target
+        with self._lock:
+            if updates:
+                self._applied_thread_state.update(updates)
+            for dead in [k for k in self._applied_thread_state if k not in live_set]:
+                self._applied_thread_state.pop(dead, None)
 
     def _restore_all_compute_threads(self) -> None:
         """Restore full CPU affinity and normal priority on compute threads when switching to GPU/Off."""
@@ -812,6 +869,7 @@ class SmartCpuScheduler:
             return
         with self._lock:
             protected = set(self._protected_tids)
+            self._applied_thread_state.clear()
         for tid in _list_own_thread_ids(self._own_pid):
             if tid in protected:
                 continue
@@ -821,18 +879,16 @@ class SmartCpuScheduler:
                 _THREAD_PRIORITY_NORMAL,
                 skip_high_priority=True,
             )
-        # Restore PyTorch thread count gently (capped at 4T to avoid 6T OpenMP contention)
-        torch_mod = sys.modules.get("torch")
-        if torch_mod is not None and self._last_torch_threads:
-            try:
-                default_t = min(max(2, self.topology.physical_count), 4)
-                torch_mod.set_num_threads(default_t)
-                self._last_torch_threads = default_t
-            except Exception:
-                pass
+        default_t = min(max(2, self.topology.physical_count), 4)
+        self._apply_torch_threads(default_t)
 
     @contextlib.contextmanager
-    def inference_guard(self, *, provider: str = "CPU") -> Iterator[Optional[CpuAllocation]]:
+    def inference_guard(
+        self,
+        *,
+        provider: str = "CPU",
+        max_torch_threads: Optional[int] = None,
+    ) -> Iterator[Optional[CpuAllocation]]:
         """Wrap any TTS synthesis block to dynamically pin CPU compute to currently free cores.
 
         No-op when running on GPU CUDA or when Smart CPU mode is Off.
@@ -846,19 +902,21 @@ class SmartCpuScheduler:
         if not self.is_active:
             with self._lock:
                 self._ensure_monitor_running()
+                self._wake_evt.set()
 
         alloc = self.get_allocation(refresh=True)
         with self._lock:
             self._in_inference += 1
-        self._apply_torch_threads(alloc.num_threads)
+        target_t = alloc.num_threads
+        if max_torch_threads is not None:
+            target_t = max(1, min(target_t, int(max_torch_threads)))
+        self._apply_torch_threads(target_t)
         self._apply_compute_affinity(alloc)
         try:
             yield alloc
         finally:
             with self._lock:
                 self._in_inference = max(0, self._in_inference - 1)
-            # Re-pin any newly spawned OpenMP/ORT worker threads created during this first inference
-            # so subsequent chunks stay cleanly isolated on the game-safe pool too.
             if self._mode != "off":
                 self._apply_compute_affinity(alloc)
 

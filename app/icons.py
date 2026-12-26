@@ -19,13 +19,11 @@ from PySide6.QtGui import (
 )
 
 ICON_PATH = Path(__file__).resolve().parent / "zhanulvoice.ico"
-CLONER_ICON_PATH = Path(__file__).resolve().parent / "cloner.ico"
 
 # Writable cache dir for runtime-generated UI arrow/checkmark PNGs (works cleanly in PyInstaller onefile!)
 _UI_ASSET_CACHE_DIR = Path(tempfile.gettempdir()) / "ZhanulVoice_ui_assets"
-COMBO_ARROW_PATH = _UI_ASSET_CACHE_DIR / "chevron_down.png"
-SPIN_UP_ARROW_PATH = _UI_ASSET_CACHE_DIR / "chevron_up.png"
-CHECKMARK_PATH = _UI_ASSET_CACHE_DIR / "checkmark.png"
+CHECKMARK_PATH = _UI_ASSET_CACHE_DIR / "checkmark_ffffff.png"
+_APP_ICON_CACHE: dict[str, QIcon] = {}
 
 
 def _find_custom_app_icon_png() -> Optional[Path]:
@@ -66,7 +64,6 @@ UiGlyph = Literal[
     "edit",
     "close",
     "headphones",
-    "window",
     "music",
     "folder",
     "plus",
@@ -143,18 +140,6 @@ def _render_ui_glyph_pixmap(glyph: UiGlyph, color: str, size: int, dpr: float = 
         p.drawArc(QRectF(s * 0.19, s * 0.19, s * 0.62, s * 0.62), 0, 180 * 16)
         p.drawRoundedRect(QRectF(s * 0.16, s * 0.49, s * 0.16, s * 0.28), s * 0.06, s * 0.06)
         p.drawRoundedRect(QRectF(s * 0.68, s * 0.49, s * 0.16, s * 0.28), s * 0.06, s * 0.06)
-    elif glyph == "window":
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        path = QPainterPath()
-        path.moveTo(s * 0.16, s * 0.28)
-        path.lineTo(s * 0.42, s * 0.28)
-        path.lineTo(s * 0.50, s * 0.37)
-        path.lineTo(s * 0.84, s * 0.37)
-        path.lineTo(s * 0.84, s * 0.77)
-        path.lineTo(s * 0.16, s * 0.77)
-        path.closeSubpath()
-        p.drawPath(path)
     elif glyph == "music":
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -327,31 +312,34 @@ def make_ui_icon(glyph: UiGlyph, color: str = "#CBD5E1", disabled_color: str = "
 
 
 def ensure_combo_arrow_png(color: str = "#94A3B8") -> str:
-    """Generate (with in-memory cache) crisp 24x24 chevrons & checkbox checkmark PNGs."""
+    """Generate (cached on disk by color hex) crisp 24x24 chevrons & checkbox checkmark PNGs."""
     global _CHECKMARK_PNG_READY
     try:
         _UI_ASSET_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
-    if not _CHECKMARK_PNG_READY or not CHECKMARK_PATH.exists():
+    if not _CHECKMARK_PNG_READY:
         try:
-            chk = _render_ui_glyph_pixmap("checkmark", "#FFFFFF", 20)
-            chk.save(str(CHECKMARK_PATH), "PNG")
+            if not (CHECKMARK_PATH.is_file() and CHECKMARK_PATH.stat().st_size > 0):
+                chk = _render_ui_glyph_pixmap("checkmark", "#FFFFFF", 20)
+                chk.save(str(CHECKMARK_PATH), "PNG")
             _CHECKMARK_PNG_READY = True
         except Exception:
             pass
 
-    cached = _ARROW_PNG_CACHE.get(color)
-    if cached and COMBO_ARROW_PATH.exists() and SPIN_UP_ARROW_PATH.exists():
+    hex_tag = "".join(ch for ch in str(color).lower() if ch in "0123456789abcdef") or "94a3b8"
+    cached = _ARROW_PNG_CACHE.get(hex_tag)
+    dn_path = _UI_ASSET_CACHE_DIR / f"chevron_down_{hex_tag}.png"
+    up_path = _UI_ASSET_CACHE_DIR / f"chevron_up_{hex_tag}.png"
+    if cached and dn_path.is_file() and up_path.is_file():
         return cached
     try:
-        pix_dn = _render_ui_glyph_pixmap("chevron_down", color, 24)
-        pix_dn.save(str(COMBO_ARROW_PATH), "PNG")
-        pix_up = _render_ui_glyph_pixmap("chevron_up", color, 24)
-        pix_up.save(str(SPIN_UP_ARROW_PATH), "PNG")
-        posix = COMBO_ARROW_PATH.as_posix()
-        _ARROW_PNG_CACHE.clear()
-        _ARROW_PNG_CACHE[color] = posix
+        if not (dn_path.is_file() and dn_path.stat().st_size > 0):
+            _render_ui_glyph_pixmap("chevron_down", color, 24).save(str(dn_path), "PNG")
+        if not (up_path.is_file() and up_path.stat().st_size > 0):
+            _render_ui_glyph_pixmap("chevron_up", color, 24).save(str(up_path), "PNG")
+        posix = dn_path.as_posix()
+        _ARROW_PNG_CACHE[hex_tag] = posix
         return posix
     except Exception:
         return ""
@@ -487,9 +475,14 @@ def render_kokoro_pixmap(size: int = 64, state: IconState = "active") -> QPixmap
 
 
 def make_qicon(state: IconState = "active") -> QIcon:
+    cache_key = "custom" if _get_custom_app_icon_image() is not None else state
+    cached = _APP_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     icon = QIcon()
     for sz in (16, 24, 32, 48, 64, 128):
         icon.addPixmap(render_kokoro_pixmap(sz, state=state))
+    _APP_ICON_CACHE[cache_key] = icon
     return icon
 
 

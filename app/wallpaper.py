@@ -135,6 +135,10 @@ class WallpaperWidget(QWidget):
     def has_wallpaper(self) -> bool:
         return not self._source_image.isNull()
 
+    @property
+    def source_image(self) -> QImage:
+        return self._source_image
+
     def set_wallpaper(
         self,
         image_path: str = "",

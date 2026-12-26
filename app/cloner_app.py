@@ -41,19 +41,16 @@ from PySide6.QtWidgets import (
 builtins.__import__ = _ORIG_IMPORT
 
 from app.audio_router import AudioRouter
-from app.config import APP_DIR, APP_NAME, BASE_DIR, MODELS_DIR, VOICE_MODELS_ROOT, AppConfig
+from app.config import APP_DIR, APP_NAME, VOICE_MODELS_ROOT, AppConfig
 from app.i18n import set_language, tr
 from app.icons import (
-    CLONER_ICON_PATH,
     ensure_combo_arrow_png,
     make_qicon,
     make_ui_icon,
-    save_windows_ico,
 )
 from app.pocket_engine import POCKET_CLONED_DIR, PocketRuEngine
 from app.qwen_engine import QWEN_06B_MODELS_DIR, Qwen3TtsEngine
 from app.theme import (
-    TOKENS,
     ThemeTokens,
     build_main_stylesheet,
     resolve_theme_tokens,
@@ -86,10 +83,17 @@ class ClonerSignals(QObject):
 class VoiceClonerWindow(QMainWindow):
     """Standalone Russian Voice Cloning Studio powered by xVibePocketTTS & Qwen3-TTS."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        config: Optional[AppConfig] = None,
+        tokens: Optional[ThemeTokens] = None,
+    ):
         super().__init__()
-        self.config = AppConfig.load()
-        set_language(self.config.ui_language)
+        if config is None:
+            self.config = AppConfig.load()
+            set_language(self.config.ui_language)
+        else:
+            self.config = config
         self.pocket_engine = PocketRuEngine()
         self.qwen_06b_engine = Qwen3TtsEngine(
             models_dir=QWEN_06B_MODELS_DIR,
@@ -109,18 +113,20 @@ class VoiceClonerWindow(QMainWindow):
         self._last_sr: int = 24000
         self._is_busy: bool = False
         self._is_playing: bool = False
-        self._theme_tokens: ThemeTokens = resolve_theme_tokens(
-            self.config.theme_id,
-            self.config.custom_accent,
-            self.config.ui_font_size,
-            self.config.ui_radius_scale,
-        )
-        set_active_tokens(self._theme_tokens)
+        if tokens is None:
+            self._theme_tokens = resolve_theme_tokens(
+                self.config.theme_id,
+                self.config.custom_accent,
+                self.config.ui_font_size,
+                self.config.ui_radius_scale,
+            )
+            set_active_tokens(self._theme_tokens)
+        else:
+            self._theme_tokens = tokens
         t = self._theme_tokens
 
         self._ui_icons = {
             "play": make_ui_icon("play", t.text_primary, t.text_disabled),
-            "play_white": make_ui_icon("play", "#FFFFFF", t.text_disabled),
             "stop": make_ui_icon("stop", t.danger_text, t.text_disabled),
             "refresh": make_ui_icon("refresh", t.text_secondary, t.text_disabled),
             "folder": make_ui_icon("folder", t.text_secondary, t.text_disabled),
@@ -216,8 +222,9 @@ class VoiceClonerWindow(QMainWindow):
 
         # --- Card 1: Create New Cloned Voice ---
         create_card, create_layout, _ = self._make_section_card(
-            "Создать клон голоса", "WAV, MP3, OGG, FLAC · 5–20 с чистой речи"
+            tr("cloner_card_create"), "WAV, MP3, OGG, FLAC · 5–20 с чистой речи"
         )
+        self._card_title_create = create_card.findChild(QLabel, "sectionTitle")
         cg = QGridLayout()
         cg.setContentsMargins(0, 0, 0, 0)
         cg.setHorizontalSpacing(10)
@@ -311,8 +318,9 @@ class VoiceClonerWindow(QMainWindow):
 
         # Card 2: Saved Cloned Voices Library
         lib_card, lib_layout, lib_hdr = self._make_section_card(
-            "Клонированные голоса", "cloned_voices"
+            tr("cloner_card_lib"), "cloned_voices"
         )
+        self._card_title_lib = lib_card.findChild(QLabel, "sectionTitle")
         self.btn_delete_all = QPushButton(tr("btn_delete_all_clones"))
         self.btn_delete_all.setObjectName("stopBtn")
         self.btn_delete_all.setIcon(self._ui_icons["trash"])
@@ -397,8 +405,9 @@ class VoiceClonerWindow(QMainWindow):
 
         # Card 3: Test & Speak with Selected Clone
         test_card, tg, _ = self._make_section_card(
-            "Тест и озвучка", "поддерживает +ударение"
+            tr("cloner_card_test"), "поддерживает +ударение"
         )
+        self._card_title_test = test_card.findChild(QLabel, "sectionTitle")
         test_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self.text_edit = QTextEdit()
@@ -896,8 +905,8 @@ class VoiceClonerWindow(QMainWindow):
             return
         removed = PocketRuEngine.delete_all_cloned_voices()
         self.pocket_engine.clear_voice_cache()
-        self.qwen_06b_engine._prompt_cache.clear()
-        self.qwen_engine._prompt_cache.clear()
+        self.qwen_06b_engine.clear_voice_cache()
+        self.qwen_engine.clear_voice_cache()
         self._refresh_clones_list()
         self.signals.status.emit(f"Удалено клонов: {removed}", "secondary")
 
@@ -1031,6 +1040,12 @@ class VoiceClonerWindow(QMainWindow):
         self.title_bar.set_nav_labels(
             [tr("cloner_nav_folder"), tr("btn_refresh")], lang_code=self.config.ui_language
         )
+        if getattr(self, "_card_title_create", None) is not None:
+            self._card_title_create.setText(tr("cloner_card_create"))
+        if getattr(self, "_card_title_lib", None) is not None:
+            self._card_title_lib.setText(tr("cloner_card_lib"))
+        if getattr(self, "_card_title_test", None) is not None:
+            self._card_title_test.setText(tr("cloner_card_test"))
         self.btn_save_clone.setText(tr("cloner_btn_save"))
         self.btn_play_ref.setText(tr("cloner_btn_sample"))
         self.btn_open_dir.setText(tr("btn_folder"))
@@ -1108,13 +1123,8 @@ def main() -> None:
         )
     )
 
-    try:
-        save_windows_ico(CLONER_ICON_PATH, state="cloner")
-    except Exception:
-        pass
-
     app.setWindowIcon(make_qicon("cloner"))
-    win = VoiceClonerWindow()
+    win = VoiceClonerWindow(config=_cfg, tokens=_tok)
     win.show()
     sys.exit(app.exec())
 

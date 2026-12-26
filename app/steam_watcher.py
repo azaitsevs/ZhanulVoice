@@ -19,7 +19,6 @@ WM_SYSKEYUP = 0x0105
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 WM_APP_SYNC_HOTKEY = 0x8001
-WM_APP_REHOOK = 0x8002
 HOTKEY_ID_MAIN = 0x5A01
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -112,6 +111,10 @@ user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
 user32.UnhookWindowsHookEx.restype = wt.BOOL
 user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
 user32.GetMessageW.restype = wt.BOOL
+user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
+user32.PeekMessageW.restype = wt.BOOL
+user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+user32.IsClipboardFormatAvailable.restype = wt.BOOL
 user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostThreadMessageW.restype = wt.BOOL
 user32.GetForegroundWindow.argtypes = []
@@ -231,7 +234,12 @@ def _get_window_title(hwnd: int) -> str:
     return buf.value
 
 
+_HOOK_MOD_HINT: Optional[tuple[bool, bool, bool]] = None
+
+
 def _read_clipboard_text() -> str:
+    if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+        return ""
     if not user32.OpenClipboard(None):
         return ""
     try:
@@ -257,11 +265,18 @@ def _is_key_down(vk: int) -> bool:
 
 def _vk_to_unicode(vk: int, scan: int, tid: int) -> str:
     state = (ctypes.c_ubyte * 256)()
-    if _is_key_down(VK_SHIFT) or _is_key_down(VK_LSHIFT) or _is_key_down(VK_RSHIFT):
+    hint = _HOOK_MOD_HINT
+    if hint is not None:
+        ctrl, shift, alt = hint
+    else:
+        ctrl = _is_key_down(VK_CONTROL) or _is_key_down(VK_LCONTROL) or _is_key_down(VK_RCONTROL)
+        shift = _is_key_down(VK_SHIFT) or _is_key_down(VK_LSHIFT) or _is_key_down(VK_RSHIFT)
+        alt = _is_key_down(VK_MENU) or _is_key_down(VK_LMENU) or _is_key_down(VK_RMENU)
+    if shift:
         state[VK_SHIFT] = 0x80
-    if _is_key_down(VK_CONTROL) or _is_key_down(VK_LCONTROL) or _is_key_down(VK_RCONTROL):
+    if ctrl:
         state[VK_CONTROL] = 0x80
-    if _is_key_down(VK_MENU) or _is_key_down(VK_LMENU) or _is_key_down(VK_RMENU):
+    if alt:
         state[VK_MENU] = 0x80
     if user32.GetKeyState(VK_CAPITAL) & 0x0001:
         state[VK_CAPITAL] = 0x01
@@ -437,12 +452,6 @@ def force_foreground_window(hwnd: int, topmost: bool = False) -> bool:
         return user32.GetForegroundWindow() == hwnd
     except Exception:
         return False
-
-
-def restore_foreground_window(hwnd: int) -> None:
-    """Return Windows focus to the previously active window/game."""
-    if hwnd:
-        force_foreground_window(hwnd, topmost=False)
 
 
 _EXTENDED_KEY_VKS: Set[int] = {
@@ -837,8 +846,6 @@ class SteamChatWatcher:
                 m = int(msg.message)
                 if m == WM_APP_SYNC_HOTKEY:
                     self._sync_kernel_hotkey()
-                elif m == WM_APP_REHOOK:
-                    self._reinstall_hook()
                 elif m == WM_HOTKEY and int(msg.wParam) == HOTKEY_ID_MAIN:
                     if self._key_capture_cb is not None or not self._tilde_overlay_enabled:
                         continue
@@ -907,6 +914,7 @@ class SteamChatWatcher:
                         self._suppressed_vks.add(vk)
                         return 1
                     elif not (flags & 0x10) and vk not in MODIFIER_VKS:
+                        self._suppressed_vks.discard(vk)
                         self._passed_down_vks.add(vk)
             except Exception as exc:
                 print(f"[SteamWatcher] Hook handler error: {exc}")
@@ -1043,8 +1051,22 @@ class SteamChatWatcher:
         return True
 
     def _handle_keydown(self, vk: int, scan: int, flags: int) -> bool:
+        global _HOOK_MOD_HINT
         # Ignore injected synthetic keystrokes
         if flags & 0x10:
+            return False
+
+        # Ultra-fast path: when overlay is closed, not recording, and Steam watcher is off,
+        # avoid 11 Win32 GetAsyncKeyState calls on every regular keystroke PC-wide!
+        if (
+            self._key_capture_cb is None
+            and not self._overlay_capture
+            and not self.enabled
+            and vk != self._overlay_vk
+            and vk != VK_SPACE
+            and vk != self._stop_digit_vk
+            and vk != self._stop_numpad_vk
+        ):
             return False
 
         ctrl = _is_key_down(VK_CONTROL) or _is_key_down(VK_LCONTROL) or _is_key_down(VK_RCONTROL)
@@ -1052,205 +1074,214 @@ class SteamChatWatcher:
         alt = _is_key_down(VK_MENU) or _is_key_down(VK_LMENU) or _is_key_down(VK_RMENU)
         win = _is_key_down(VK_LWIN) or _is_key_down(VK_RWIN)
 
-        # One-shot interactive hotkey binder recording mode
-        if self._key_capture_cb is not None:
-            if vk in PURE_MODIFIER_VKS:
-                return False
-            if vk == VK_ESCAPE and not ctrl and not alt and not shift:
+        _HOOK_MOD_HINT = (ctrl, shift, alt)
+        try:
+            # One-shot interactive hotkey binder recording mode
+            if self._key_capture_cb is not None:
+                if vk in PURE_MODIFIER_VKS:
+                    return False
+                if vk == VK_ESCAPE and not ctrl and not alt and not shift:
+                    cb = self._key_capture_cb
+                    self._key_capture_cb = None
+                    self._request_hotkey_sync()
+                    cb(0, "")
+                    return True
+                if win or (alt and vk in (VK_TAB, VK_F4)):
+                    return False
+                if vk in (VK_RETURN, VK_BACK, VK_SPACE) and not ctrl and not alt:
+                    return True
+                mods = normalize_hotkey_mods(
+                    "+".join(m for m, on in (("Ctrl", ctrl), ("Alt", alt), ("Shift", shift)) if on)
+                )
                 cb = self._key_capture_cb
                 self._key_capture_cb = None
-                self._request_hotkey_sync()
-                cb(0, "")
+                cb(vk, mods)
                 return True
-            if win or (alt and vk in (VK_TAB, VK_F4)):
-                return False
-            if vk in (VK_RETURN, VK_BACK, VK_SPACE) and not ctrl and not alt:
-                return True
-            mods = normalize_hotkey_mods(
-                "+".join(m for m, on in (("Ctrl", ctrl), ("Alt", alt), ("Shift", shift)) if on)
-            )
-            cb = self._key_capture_cb
-            self._key_capture_cb = None
-            cb(vk, mods)
-            return True
 
-        # Global Stop-All-Mic-Audio Hotkey ([Alt/Ctrl/Letter/`] + [0..9]) — works anywhere without breaking typing!
-        if (
-            self._stop_digit_vk
-            and vk in (self._stop_digit_vk, self._stop_numpad_vk)
-            and self._is_stop_mod_held(ctrl, shift, alt)
-        ):
-            is_letter_mod = len(self._stop_mod_key) == 1 and "A" <= self._stop_mod_key.upper() <= "Z"
-            hwnd_check = user32.GetForegroundWindow()
-            pid_check = wt.DWORD(0)
-            if hwnd_check:
-                user32.GetWindowThreadProcessId(hwnd_check, ctypes.byref(pid_check))
-            # Avoid stealing letter+digit combos while user is typing inside KokoroVoice itself
-            if not (is_letter_mod and int(pid_check.value) == self._own_pid and not self._overlay_capture):
+            hwnd = 0
+            tid = 0
+            fg_pid = -1
+
+            def _ensure_fg() -> tuple[int, int, int]:
+                nonlocal hwnd, tid, fg_pid
+                if fg_pid < 0:
+                    hwnd = user32.GetForegroundWindow()
+                    pid = wt.DWORD(0)
+                    tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) if hwnd else 0
+                    fg_pid = int(pid.value)
+                return hwnd, tid, fg_pid
+
+            # Global Stop-All-Mic-Audio Hotkey ([Alt/Ctrl/Letter/`] + [0..9]) — works anywhere without breaking typing!
+            if (
+                self._stop_digit_vk
+                and vk in (self._stop_digit_vk, self._stop_numpad_vk)
+                and self._is_stop_mod_held(ctrl, shift, alt)
+            ):
+                is_letter_mod = len(self._stop_mod_key) == 1 and "A" <= self._stop_mod_key.upper() <= "Z"
+                blocked_in_own = False
+                if is_letter_mod and not self._overlay_capture:
+                    _, _, fg_check = _ensure_fg()
+                    blocked_in_own = fg_check == self._own_pid
+                if not blocked_in_own:
+                    now = time.monotonic()
+                    if now - self._last_stop_ts > 0.15:
+                        self._last_stop_ts = now
+                        if self._overlay_capture:
+                            self._set_overlay_capture_state(False)
+                            self._emit_overlay_key("dismiss", "")
+                        if self._on_stop_all_hotkey:
+                            self._on_stop_all_hotkey()
+                    return True
+
+            # Active non-focus-stealing overlay capture: route keys to overlay & block them from game
+            if self._overlay_capture:
+                _, tid_ov, _ = _ensure_fg()
+                return self._handle_overlay_keydown(vk, scan, tid_ov, ctrl, shift, alt, win)
+
+            # Global Overlay Hotkey #1: customizable main overlay hotkey (default ` / ё)
+            if (
+                self.tilde_overlay_enabled
+                and self._overlay_vk
+                and vk == self._overlay_vk
+                and ctrl == self._overlay_req_ctrl
+                and alt == self._overlay_req_alt
+                and shift == self._overlay_req_shift
+                and not win
+            ):
+                hwnd_hk, _, fg_hk = _ensure_fg()
+                if fg_hk != self._own_pid or is_safe_inside_own_app(self._overlay_vk, self._overlay_mods):
+                    now = time.monotonic()
+                    if now - self._last_hotkey_ts > 0.20:
+                        self._last_hotkey_ts = now
+                        self._set_overlay_capture_state(True)
+                        if self._on_quick_hotkey:
+                            self._on_quick_hotkey(int(hwnd_hk or 0))
+                    return True  # Suppress bound hotkey in underlying window
+
+            # Global Overlay Hotkey #2: Ctrl + Shift + Space
+            if vk == VK_SPACE and ctrl and shift and not alt and not win:
+                hwnd_sp, _, _ = _ensure_fg()
                 now = time.monotonic()
-                if now - self._last_stop_ts > 0.15:
-                    self._last_stop_ts = now
-                    if self._overlay_capture:
-                        self._set_overlay_capture_state(False)
-                        self._emit_overlay_key("dismiss", "")
-                    if self._on_stop_all_hotkey:
-                        self._on_stop_all_hotkey()
+                if now - self._last_hotkey_ts > 0.30:
+                    self._last_hotkey_ts = now
+                    self._set_overlay_capture_state(True)
+                    if self._on_quick_hotkey:
+                        self._on_quick_hotkey(int(hwnd_sp or 0))
                 return True
 
-        hwnd = user32.GetForegroundWindow()
-        pid = wt.DWORD(0)
-        tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) if hwnd else 0
-        fg_pid = int(pid.value)
+            if not self.enabled:
+                return False
+            hwnd, tid, fg_pid = _ensure_fg()
+            if not hwnd:
+                return False
 
-        # Active non-focus-stealing overlay capture: route keys to overlay & block them from game
-        if self._overlay_capture:
-            return self._handle_overlay_keydown(vk, scan, tid, ctrl, shift, alt, win)
+            # Cache (hwnd, fg_pid) -> proc_name so OpenProcess only runs on window switch, not every keystroke
+            c_hwnd, c_pid, c_proc = getattr(self, "_proc_cache", (0, 0, ""))
+            if hwnd == c_hwnd and fg_pid == c_pid:
+                proc_name = c_proc
+            else:
+                proc_name = _get_process_name(fg_pid)
+                self._proc_cache = (hwnd, fg_pid, proc_name)
 
-        # Global Overlay Hotkey #1: customizable main overlay hotkey (default ` / ё)
-        if (
-            self.tilde_overlay_enabled
-            and self._overlay_vk
-            and vk == self._overlay_vk
-            and ctrl == self._overlay_req_ctrl
-            and alt == self._overlay_req_alt
-            and shift == self._overlay_req_shift
-            and not win
-            and (fg_pid != self._own_pid or is_safe_inside_own_app(self._overlay_vk, self._overlay_mods))
-        ):
-            now = time.monotonic()
-            if now - self._last_hotkey_ts > 0.20:
-                self._last_hotkey_ts = now
-                # Arm capture synchronously right now so fast combos like key -> 1 NEVER leak into the game!
-                self._set_overlay_capture_state(True)
-                if self._on_quick_hotkey:
-                    self._on_quick_hotkey(int(hwnd or 0))
-            return True  # Suppress bound hotkey in underlying window
+            if proc_name not in STEAM_PROCESSES:
+                if self._buffer:
+                    self.clear_buffer()
+                self._last_hwnd = hwnd
+                return False
 
-        # Global Overlay Hotkey #2: Ctrl + Shift + Space
-        if vk == VK_SPACE and ctrl and shift and not alt and not win:
-            now = time.monotonic()
-            if now - self._last_hotkey_ts > 0.30:
-                self._last_hotkey_ts = now
-                self._set_overlay_capture_state(True)
-                if self._on_quick_hotkey:
-                    self._on_quick_hotkey(int(hwnd or 0))
-            return True
-
-        if not self.enabled or not hwnd:
-            return False
-
-        # Cache (hwnd, fg_pid) -> proc_name so OpenProcess only runs on window switch, not every keystroke
-        c_hwnd, c_pid, c_proc = getattr(self, "_proc_cache", (0, 0, ""))
-        if hwnd == c_hwnd and fg_pid == c_pid:
-            proc_name = c_proc
-        else:
-            proc_name = _get_process_name(fg_pid)
-            self._proc_cache = (hwnd, fg_pid, proc_name)
-
-        if proc_name not in STEAM_PROCESSES:
-            if self._buffer:
-                self.clear_buffer()
-            self._last_hwnd = hwnd
-            return False
-
-        title = _get_window_title(hwnd)
-        # Skip the main Steam Library/Store window itself if title is exactly "Steam"
-        # (Steam Friends & Chat windows have titles like "Список друзей", "Friends List",
-        # friend nickname, or chat group name).
-        if title.strip().lower() == "steam":
-            if self._buffer:
-                self.clear_buffer()
-            self._last_hwnd = hwnd
-            return
-
-        if hwnd != self._last_hwnd:
-            self._buffer = ""
-            self._select_all = False
-            self._last_hwnd = hwnd
-
-        # Control shortcuts inside Steam Chat
-        if ctrl and not alt:
-            if vk == VK_A:
-                self._select_all = True
+            title = _get_window_title(hwnd)
+            if title.strip().lower() == "steam":
+                if self._buffer:
+                    self.clear_buffer()
+                self._last_hwnd = hwnd
                 return
-            if vk == VK_X:
-                if self._select_all:
-                    self._buffer = ""
-                    self._select_all = False
-                    self._notify_buf(title)
-                return
-            if vk == VK_V:
-                pasted = _read_clipboard_text().replace("\r\n", " ").replace("\n", " ")
-                if pasted:
+
+            if hwnd != self._last_hwnd:
+                self._buffer = ""
+                self._select_all = False
+                self._last_hwnd = hwnd
+
+            if ctrl and not alt:
+                if vk == VK_A:
+                    self._select_all = True
+                    return
+                if vk == VK_X:
                     if self._select_all:
-                        self._buffer = pasted
+                        self._buffer = ""
+                        self._select_all = False
+                        self._notify_buf(title)
+                    return
+                if vk == VK_V:
+                    pasted = _read_clipboard_text().replace("\r\n", " ").replace("\n", " ")
+                    if pasted:
+                        if self._select_all:
+                            self._buffer = pasted
+                            self._select_all = False
+                        else:
+                            self._buffer += pasted
+                        self._notify_buf(title)
+                    return
+                if vk == VK_BACK:
+                    if self._select_all:
+                        self._buffer = ""
                         self._select_all = False
                     else:
-                        self._buffer += pasted
+                        self._buffer = self._buffer.rstrip()
+                        idx = self._buffer.rfind(" ")
+                        self._buffer = self._buffer[: idx + 1] if idx >= 0 else ""
                     self._notify_buf(title)
+                    return
                 return
+
+            if alt and not ctrl:
+                return
+
+            if vk == VK_ESCAPE:
+                self.clear_buffer()
+                return
+
             if vk == VK_BACK:
                 if self._select_all:
                     self._buffer = ""
                     self._select_all = False
-                else:
-                    self._buffer = self._buffer.rstrip()
-                    idx = self._buffer.rfind(" ")
-                    self._buffer = self._buffer[: idx + 1] if idx >= 0 else ""
+                elif self._buffer:
+                    self._buffer = self._buffer[:-1]
                 self._notify_buf(title)
                 return
-            return
 
-        if alt and not ctrl:
-            return
-
-        if vk == VK_ESCAPE:
-            self.clear_buffer()
-            return
-
-        if vk == VK_BACK:
-            if self._select_all:
+            if vk == VK_RETURN:
+                if shift:
+                    self._buffer += " "
+                    self._select_all = False
+                    self._notify_buf(title)
+                    return
+                msg = self._buffer.strip()
                 self._buffer = ""
                 self._select_all = False
-            elif self._buffer:
-                self._buffer = self._buffer[:-1]
-            self._notify_buf(title)
-            return
-
-        if vk == VK_RETURN:
-            if shift:
-                # Shift+Enter inserts a newline in Steam chat without sending
-                self._buffer += " "
-                self._select_all = False
                 self._notify_buf(title)
+                if msg:
+                    if self.ignore_slash_commands and msg.startswith("/"):
+                        return
+                    if self._on_message:
+                        self._on_message(msg, title)
                 return
-            msg = self._buffer.strip()
-            self._buffer = ""
-            self._select_all = False
-            self._notify_buf(title)
-            if msg:
-                if self.ignore_slash_commands and msg.startswith("/"):
-                    return
-                threading.Thread(
-                    target=self._on_message, args=(msg, title), daemon=True
-                ).start()
-            return
 
-        if vk in (VK_TAB, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN):
-            self._select_all = False
-            return
-
-        ch = _vk_to_unicode(vk, scan, tid)
-        if ch and ch.isprintable():
-            if self._select_all:
-                self._buffer = ch
+            if vk in (VK_TAB, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN):
                 self._select_all = False
-            else:
-                self._buffer += ch
-            # Cap runaway buffer
-            if len(self._buffer) > 1000:
-                self._buffer = self._buffer[-1000:]
-            self._notify_buf(title)
+                return
+
+            ch = _vk_to_unicode(vk, scan, tid)
+            if ch and ch.isprintable():
+                if self._select_all:
+                    self._buffer = ch
+                    self._select_all = False
+                else:
+                    self._buffer += ch
+                if len(self._buffer) > 1000:
+                    self._buffer = self._buffer[-1000:]
+                self._notify_buf(title)
+        finally:
+            _HOOK_MOD_HINT = None
 
     def _notify_buf(self, title: str) -> None:
         if self._on_buffer_changed:

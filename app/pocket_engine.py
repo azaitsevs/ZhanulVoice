@@ -40,11 +40,13 @@ BUILTIN_VOICES: Dict[str, Tuple[str, str]] = {
 COMBINING_ACUTE = "\u0301"
 RUSSIAN_VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
 _PREFIX_STRESS = re.compile(rf"\+([{RUSSIAN_VOWELS}])")
-_SUFFIX_STRESS = re.compile(rf"([{RUSSIAN_VOWELS}]){COMBINING_ACUTE}")
 _PREFIX_YO_STRESS = re.compile(r"\+([ёЁ])")
 _SUFFIX_YO_STRESS = re.compile(rf"([ёЁ]){COMBINING_ACUTE}")
 _MANUAL_STRESS_SKIP_REGEX = rf"(?iu:(?<![а-яё])[а-яё]+{COMBINING_ACUTE}[а-яё]*(?![а-яё]))"
 _RUACCENT_SKIP_REGEX = r"[^\w\s]"
+_YO_RE = re.compile(r"[ёЁ]")
+_RU_VOWEL_RE = re.compile(rf"[{RUSSIAN_VOWELS}]")
+_NON_LETTER_RE = re.compile(r"[^а-яА-ЯёЁa-zA-Z]")
 _FAST_IMPORT_LOCK = threading.Lock()
 
 
@@ -153,7 +155,8 @@ def _load_pocket_model_fast(
 
         sd = safetensors.torch.load_file(str(weights_file), device=device)
         model.load_state_dict(sd, strict=True, assign=True)
-        model.to(device)
+        if str(device) != "cpu":
+            model.to(device)
         model.mimi.eval()
         model.eval()
         stamp_state_names(model)
@@ -277,6 +280,7 @@ class PocketRuEngine:
             self._voice_states.clear()
             self._voice_hm_states.clear()
             self._phrase_cache.clear()
+            self._voice_stream_gain.clear()
             self._voices_cache = (0.0, {})
 
     def unload(self) -> None:
@@ -285,6 +289,7 @@ class PocketRuEngine:
             self._voice_states.clear()
             self._voice_hm_states.clear()
             self._phrase_cache.clear()
+            self._voice_stream_gain.clear()
             self._voices_cache = (0.0, {})
             if self._fast_runner is not None:
                 try:
@@ -424,6 +429,7 @@ class PocketRuEngine:
         self.cloned_dir.mkdir(parents=True, exist_ok=True)
         voices: Dict[str, Dict[str, str]] = {}
         builtin_files = set()
+        allowed_exts = {".wav", ".mp3", ".ogg", ".flac", ".aiff", ".safetensors"}
 
         for key, (label_key, fname) in BUILTIN_VOICES.items():
             fpath = self.voices_dir / fname
@@ -432,21 +438,13 @@ class PocketRuEngine:
                 builtin_files.add(fname.lower())
 
         clone_tag = tr("voice_tag_clone")
-        # Dedicated cloned_voices folder (primary location for all cloned voices)
-        for ext in ("*.wav", "*.mp3", "*.ogg", "*.flac", "*.safetensors"):
-            for p in sorted(self.cloned_dir.glob(ext)):
-                if p.name.startswith("."):
-                    continue
-                key = f"clone:{p.stem}"
-                voices[key] = {
-                    "label": f"{p.stem} ({clone_tag})",
-                    "path": str(p),
-                }
-
-        # Backwards compatibility: also scan any user files dropped in voices/
-        for ext in ("*.wav", "*.mp3", "*.ogg", "*.flac", "*.safetensors"):
-            for p in sorted(self.voices_dir.glob(ext)):
-                if p.name.lower() in builtin_files or p.name.startswith("."):
+        for folder, check_builtin in ((self.cloned_dir, False), (self.voices_dir, True)):
+            entries = sorted(
+                (p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in allowed_exts),
+                key=lambda x: x.name.lower(),
+            )
+            for p in entries:
+                if check_builtin and p.name.lower() in builtin_files:
                     continue
                 key = f"clone:{p.stem}"
                 if key not in voices:
@@ -455,9 +453,6 @@ class PocketRuEngine:
                         "path": str(p),
                     }
         return voices
-
-    def _ensure_ruaccent(self):
-        return get_shared_ruaccent()
 
     def _start_ruaccent_warmup(self) -> None:
         """Warm up the shared RUAccent silently in a low-priority background thread after PocketTTS is already ready."""
@@ -468,13 +463,13 @@ class PocketRuEngine:
 
         def _warm() -> None:
             try:
-                import ctypes
-                k32 = ctypes.windll.kernel32
-                k32.SetThreadPriority(k32.GetCurrentThread(), -2)  # THREAD_PRIORITY_LOWEST
+                get_cpu_scheduler().pin_current_thread(
+                    get_cpu_scheduler()._full_mask, priority=-2
+                )
             except Exception:
                 pass
             try:
-                self._ensure_ruaccent()
+                get_shared_ruaccent()
             except Exception as exc:
                 print(f"[PocketRuEngine] Background RUAccent warmup failed: {exc}")
             finally:
@@ -506,8 +501,8 @@ class PocketRuEngine:
         res = _to_model_stress(prepared)
         # If a short Russian utterance has ZERO stress marks and no 'ё' (e.g. "щас.", "да.", "нет."),
         # xVibePocketTTS can drift into its English base accent — mark the sole vowel explicitly!
-        if COMBINING_ACUTE not in res and not re.search(r"[ёЁ]", res):
-            vowels = list(re.finditer(rf"[{RUSSIAN_VOWELS}]", res))
+        if COMBINING_ACUTE not in res and not _YO_RE.search(res):
+            vowels = list(_RU_VOWEL_RE.finditer(res))
             if len(vowels) == 1:
                 pos = vowels[0].end()
                 res = res[:pos] + COMBINING_ACUTE + res[pos:]
@@ -565,7 +560,8 @@ class PocketRuEngine:
             # Disable pocket_tts beartype runtime type-checking & skip eager dynamo/scipy imports
             TTSModel = _import_pocket_tts_fast()
 
-            yaml_path = _write_local_yaml(self.models_dir, POCKET_CONFIG_PATH)
+            yaml_path = self.models_dir / "russian_local.yaml"
+            _write_local_yaml(self.models_dir, yaml_path)
             device = (
                 "cuda"
                 if (self._preferred_device == "gpu" and torch.cuda.is_available())
@@ -584,7 +580,6 @@ class PocketRuEngine:
                 temp=0.5,
                 eos_threshold=-1.0,
             )
-            self._model.eval()
             self._build_fast_runner(device)
             self.active_provider = "GPU CUDA" if device == "cuda" else "CPU"
             self._ready = True
@@ -635,6 +630,7 @@ class PocketRuEngine:
         for old_k in [k for k in self._voice_states if k.startswith(stale_prefix)]:
             self._voice_states.pop(old_k, None)
             self._voice_hm_states.pop(old_k, None)
+            self._voice_stream_gain.pop(old_k, None)
         for old_pk in [pk for pk in self._phrase_cache if pk[1].startswith(stale_prefix)]:
             self._phrase_cache.pop(old_pk, None)
 
@@ -688,11 +684,8 @@ class PocketRuEngine:
         while len(self._voice_states) > self._voice_states_max:
             evicted_k, _ = self._voice_states.popitem(last=False)
             self._voice_hm_states.pop(evicted_k, None)
+            self._voice_stream_gain.pop(evicted_k, None)
         return cache_key, state, hm
-
-    def _get_voice_state(self, voice_key: str) -> dict:
-        _, state, _ = self._get_voice_state_and_hm(voice_key)
-        return state
 
     @staticmethod
     def save_cloned_voice_sample(
@@ -851,7 +844,7 @@ class PocketRuEngine:
                 prepared = self._prepare_russian_text(seg)
                 # Pad with spaces ONLY for ultra-short 1-word phrases (<= 5 letters like "щас"/"чё")
                 # so normal phrases keep 100% original silky flow!
-                letters_only = re.sub(r"[^а-яА-ЯёЁa-zA-Z]", "", seg)
+                letters_only = _NON_LETTER_RE.sub("", seg)
                 if len(letters_only) <= 5:
                     prepared = "    " + prepared
 
@@ -876,7 +869,10 @@ class PocketRuEngine:
                         if use_fast:
                             try:
                                 for chunk_tensor in self._fast_runner.generate_audio_stream(
-                                    voice_hm, sub_chunk, cancel_check=cancel_check
+                                    voice_hm,
+                                    sub_chunk,
+                                    cancel_check=cancel_check,
+                                    pre_split=True,
                                 ):
                                     if _cancelled():
                                         return
@@ -916,7 +912,10 @@ class PocketRuEngine:
                             # Fast runner yields a full 80 ms frame on chunk 1 (4x WASAPI blocks),
                             # then batches [2, 4, 6] frames — zero redundant 180 ms delay needed!
                             for chunk_tensor in self._fast_runner.generate_audio_stream(
-                                voice_hm, sub_chunk, cancel_check=cancel_check
+                                voice_hm,
+                                sub_chunk,
+                                cancel_check=cancel_check,
+                                pre_split=True,
                             ):
                                 if _cancelled():
                                     return
@@ -980,27 +979,3 @@ class PocketRuEngine:
                 self._phrase_cache.move_to_end(phrase_key)
                 while len(self._phrase_cache) > self._phrase_cache_max:
                     self._phrase_cache.popitem(last=False)
-
-    def prewarm_phrases(
-        self,
-        phrases: List[str],
-        voice: str = "male_deep",
-        speed: float = 1.0,
-        temperature: float = 0.45,
-        expand_slang: bool = False,
-    ) -> None:
-        """Pre-synthesize quick phrases into RAM cache so 1-click replies have 0ms latency."""
-        for p in phrases:
-            if not self._ready:
-                return
-            try:
-                for _ in self.synthesize_stream(
-                    p,
-                    voice=voice,
-                    speed=speed,
-                    expand_slang=expand_slang,
-                    temperature=temperature,
-                ):
-                    pass
-            except Exception:
-                pass

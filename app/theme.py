@@ -46,8 +46,6 @@ class ThemeTokens:
 
     # Restrained Semantic Statuses
     ok: str = "#34D399"
-    ok_bg: str = "#0E221B"
-    ok_border: str = "#1E4D3C"
 
     warn: str = "#F59E0B"
     warn_bg: str = "#241B0D"
@@ -60,8 +58,7 @@ class ThemeTokens:
     danger_border: str = "#A83A4E"
     danger_text: str = "#FEE2E2"
 
-    # Type & geometry scale (crisp Segoe UI on FreeType + Screenshot 1 soft pill radii)
-    font_family: str = '"Segoe UI", sans-serif'
+    # Type & geometry scale (crisp FreeType Inter + soft pill radii)
     font_size: int = 13
     radius_sm: int = 8
     radius_md: int = 12
@@ -251,8 +248,6 @@ THEME_PRESETS: dict[str, tuple[str, ThemeTokens]] = {
             wave_mid="#874358",
             wave_end="#A54829",
             ok="#236747",
-            ok_bg="#E7EFDD",
-            ok_border="#89AA92",
             warn="#805517",
             warn_bg="#FBE9C6",
             warn_border="#BE8F49",
@@ -293,8 +288,6 @@ THEME_PRESETS: dict[str, tuple[str, ThemeTokens]] = {
             wave_mid="#2563EB",
             wave_end="#0284C7",
             ok="#059669",
-            ok_bg="#ECFDF5",
-            ok_border="#6EE7B7",
             warn="#B45309",
             warn_bg="#FEF3C7",
             warn_border="#F59E0B",
@@ -441,6 +434,18 @@ def status_text_style(kind: str, t: Optional[ThemeTokens] = None) -> str:
     return f"color: {c}; font-weight: 600; font-size: {max(11, tok.font_size - 1)}px; background: transparent;"
 
 
+def _resolve_ui_asset_url(arrow_png_path: str, kind: str) -> str:
+    if not arrow_png_path:
+        return ""
+    if kind == "up":
+        return arrow_png_path.replace("chevron_down", "chevron_up")
+    if kind == "check":
+        from pathlib import Path
+
+        return Path(arrow_png_path).with_name("checkmark_ffffff.png").as_posix()
+    return arrow_png_path
+
+
 def build_main_stylesheet(
     t: ThemeTokens = TOKENS,
     arrow_png_path: str = "",
@@ -453,9 +458,10 @@ def build_main_stylesheet(
         if arrow_png_path
         else "width: 10px; height: 10px;"
     )
+    up_png = _resolve_ui_asset_url(arrow_png_path, "up")
     up_arrow_rule = (
-        f'image: url("{arrow_png_path.replace("chevron_down.png", "chevron_up.png")}"); width: 10px; height: 10px;'
-        if arrow_png_path
+        f'image: url("{up_png}"); width: 10px; height: 10px;'
+        if up_png
         else "width: 0px; height: 0px;"
     )
     down_spin_rule = (
@@ -463,7 +469,7 @@ def build_main_stylesheet(
         if arrow_png_path
         else "width: 0px; height: 0px;"
     )
-    check_png = arrow_png_path.replace("chevron_down.png", "checkmark.png") if arrow_png_path else ""
+    check_png = _resolve_ui_asset_url(arrow_png_path, "check")
     check_img_rule = f'image: url("{check_png}");' if check_png else ""
 
     # Signature Screenshot 1 gradient for primary CTA
@@ -705,11 +711,15 @@ QLineEdit#heroInput {{
 QLineEdit:hover {{
     border-color: {t.border_strong};
 }}
-QLineEdit:focus, QLineEdit#heroInput:focus {{
+QLineEdit:focus {{
+    border: 2px solid {t.focus_ring};
+    padding: 5px 11px;
+}}
+QLineEdit#heroInput:focus {{
     border: 2px solid {t.focus_ring};
     padding: 7px 13px;
 }}
-QTextEdit, QPlainTextEdit {{
+QTextEdit {{
     background-color: {input_bg};
     border: 1px solid {t.border_default};
     border-radius: {t.radius_md}px;
@@ -718,13 +728,13 @@ QTextEdit, QPlainTextEdit {{
     font-size: {fs_lg}px;
     selection-background-color: {t.accent};
 }}
-QTextEdit:hover, QPlainTextEdit:hover {{
+QTextEdit:hover {{
     border-color: {t.border_strong};
 }}
-QTextEdit:focus, QPlainTextEdit:focus {{
+QTextEdit:focus {{
     border: 2px solid {t.focus_ring};
 }}
-QDoubleSpinBox, QSpinBox {{
+QDoubleSpinBox {{
     background-color: {input_bg};
     border: 1px solid {t.border_default};
     border-radius: {t.radius_md}px;
@@ -732,13 +742,13 @@ QDoubleSpinBox, QSpinBox {{
     min-height: 26px;
     color: {t.text_primary};
 }}
-QDoubleSpinBox:hover, QSpinBox:hover {{
+QDoubleSpinBox:hover {{
     border-color: {t.border_strong};
 }}
-QDoubleSpinBox:focus, QSpinBox:focus {{
+QDoubleSpinBox:focus {{
     border: 2px solid {t.focus_ring};
 }}
-QDoubleSpinBox::up-button, QSpinBox::up-button {{
+QDoubleSpinBox::up-button {{
     subcontrol-origin: border;
     subcontrol-position: top right;
     width: 22px;
@@ -747,7 +757,7 @@ QDoubleSpinBox::up-button, QSpinBox::up-button {{
     border-top-right-radius: {max(2, t.radius_md - 1)}px;
     background-color: {surf_bg};
 }}
-QDoubleSpinBox::down-button, QSpinBox::down-button {{
+QDoubleSpinBox::down-button {{
     subcontrol-origin: border;
     subcontrol-position: bottom right;
     width: 22px;
@@ -755,14 +765,14 @@ QDoubleSpinBox::down-button, QSpinBox::down-button {{
     border-bottom-right-radius: {max(2, t.radius_md - 1)}px;
     background-color: {surf_bg};
 }}
-QDoubleSpinBox::up-button:hover, QSpinBox::up-button:hover,
-QDoubleSpinBox::down-button:hover, QSpinBox::down-button:hover {{
+QDoubleSpinBox::up-button:hover,
+QDoubleSpinBox::down-button:hover {{
     background-color: {t.bg_control_hover};
 }}
-QDoubleSpinBox::up-arrow, QSpinBox::up-arrow {{
+QDoubleSpinBox::up-arrow {{
     {up_arrow_rule}
 }}
-QDoubleSpinBox::down-arrow, QSpinBox::down-arrow {{
+QDoubleSpinBox::down-arrow {{
     {down_spin_rule}
 }}
 
@@ -1282,7 +1292,7 @@ def build_overlay_stylesheet(
         if arrow_png_path
         else "width: 9px; height: 9px;"
     )
-    check_png = arrow_png_path.replace("chevron_down.png", "checkmark.png") if arrow_png_path else ""
+    check_png = _resolve_ui_asset_url(arrow_png_path, "check")
     check_img_rule = f'image: url("{check_png}");' if check_png else ""
 
     alpha = max(0.45, min(1.0, float(card_opacity) / 100.0)) if has_wallpaper else 1.0
@@ -1420,30 +1430,6 @@ QPushButton#ovStop:hover {{
     border-color: {t.danger};
     color: #ffffff;
 }}
-QPushButton#ovSfxPill {{
-    background-color: {ov_elev};
-    border: 1px solid {t.border_default};
-    border-radius: {pill_r}px;
-    padding: 4px 12px;
-    color: {t.text_primary};
-    font-size: 12px;
-    font-weight: 500;
-    text-align: left;
-}}
-QPushButton#ovSfxPill:hover {{
-    background-color: {t.accent_soft_bg};
-    border-color: {t.focus_ring};
-}}
-QPushButton#ovSfxPillEmpty {{
-    background-color: {t.bg_subtle};
-    border: 1px dashed {t.border_default};
-    border-radius: {pill_r}px;
-    padding: 4px 12px;
-    color: {t.text_muted};
-    font-size: 12px;
-    font-weight: 500;
-    text-align: left;
-}}
 QPushButton#ovLbStart {{
     background-color: {t.accent_soft_bg};
     border: 1px solid {t.accent_soft_border};
@@ -1470,16 +1456,6 @@ QPushButton#ovLbStop {{
 QPushButton#ovLbStop:hover {{
     background-color: {t.danger_hover};
     color: #ffffff;
-}}
-QPushButton#ovSfxPillFlash {{
-    background-color: {t.accent};
-    border: 1px solid {t.focus_ring};
-    border-radius: {pill_r}px;
-    padding: 4px 12px;
-    color: #ffffff;
-    font-size: 12px;
-    font-weight: 700;
-    text-align: left;
 }}
 QCheckBox {{
     color: {t.text_secondary};

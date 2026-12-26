@@ -51,7 +51,6 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
             "kokoro-config.json",
             "tokenizer*",
             "ru_g2p.py",
-            "espeak-data/*",
             "espeak-data/**",
         ),
     ),
@@ -187,6 +186,19 @@ def download_official_model(
                 if src_p.resolve() != dst.resolve() and not dst.exists():
                     import shutil
                     shutil.move(str(src_p), str(dst))
+            # Remove empty nested directories left behind by hf_hub_download
+            nested_ru = spec.target_dir / "ru"
+            if nested_ru.is_dir():
+                for d in sorted(nested_ru.rglob("*"), reverse=True):
+                    if d.is_dir():
+                        try:
+                            d.rmdir()
+                        except OSError:
+                            pass
+                try:
+                    nested_ru.rmdir()
+                except OSError:
+                    pass
         else:
             kwargs = {
                 "repo_id": spec.repo_id,

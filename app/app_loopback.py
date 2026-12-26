@@ -28,9 +28,12 @@ PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0
 
 AUDCLNT_SHAREMODE_SHARED = 0
 AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
+AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+_WAIT_OBJECT_0 = 0
+_WAIT_OBJECT_1 = 1
 
 WAVE_FORMAT_IEEE_FLOAT = 3
 VT_BLOB = 65
@@ -281,6 +284,14 @@ if os.name == "nt":
         _k32.GetCurrentThread.restype = wt.HANDLE
         _k32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
         _k32.SetThreadPriority.restype = wt.BOOL
+        _k32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+        _k32.CreateEventW.restype = wt.HANDLE
+        _k32.SetEvent.argtypes = [wt.HANDLE]
+        _k32.SetEvent.restype = wt.BOOL
+        _k32.CloseHandle.argtypes = [wt.HANDLE]
+        _k32.CloseHandle.restype = wt.BOOL
+        _k32.WaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.POINTER(wt.HANDLE), wt.BOOL, wt.DWORD]
+        _k32.WaitForMultipleObjects.restype = wt.DWORD
         _kernel32_prio = _k32
     except Exception:
         _kernel32_prio = None
@@ -320,33 +331,47 @@ class CapturableWindow:
         return f"{prefix}{t} — {self.process_name}"
 
 
-def _find_root_same_exe_pid(pid: int) -> tuple[int, str]:
+def _find_root_same_exe_pid(
+    pid: int, cache: Optional[dict[int, tuple[int, str]]] = None
+) -> tuple[int, str]:
     """Walk up parent processes with the same executable name so multi-process apps
     like Chrome/Edge/Telegram capture their audio utility child processes too."""
+    if cache is not None and pid in cache:
+        return cache[pid]
     try:
         proc = psutil.Process(pid)
         exe_name = proc.name()
+        low_exe = exe_name.lower()
         cur = proc
+        visited: list[int] = [int(pid)]
         while True:
             parent = cur.parent()
             if parent is None or parent.pid == cur.pid:
                 break
             try:
-                if parent.name().lower() == exe_name.lower():
+                if parent.name().lower() == low_exe:
                     cur = parent
+                    visited.append(int(cur.pid))
                     continue
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 break
             break
-        return int(cur.pid), exe_name
+        res = (int(cur.pid), exe_name)
     except (psutil.NoSuchProcess, psutil.AccessDenied):
-        return int(pid), ""
+        res = (int(pid), "")
+        visited = [int(pid)]
+    if cache is not None:
+        for vp in visited:
+            cache[vp] = res
+    return res
 
 
-def _get_active_audio_root_pids() -> dict[int, str]:
+def _get_active_audio_root_pids(
+    pid_cache: Optional[dict[int, tuple[int, str]]] = None,
+) -> dict[int, str]:
     """Return {root_pid: exe_name} for processes that currently own a Windows audio session."""
-    active: dict[int, str] = {}
     own_pid = os.getpid()
+    raw_pids: Set[int] = set()
     from app.audio_router import COM_PYCAW_LOCK
 
     with COM_PYCAW_LOCK:
@@ -354,23 +379,24 @@ def _get_active_audio_root_pids() -> dict[int, str]:
             from pycaw.pycaw import AudioUtilities
 
             comtypes.CoInitialize()
-            sessions = None
+            sessions = ses = None
             try:
                 sessions = AudioUtilities.GetAllSessions()
                 for ses in sessions:
-                    if not ses.Process:
-                        continue
                     pid = int(ses.ProcessId or 0)
-                    if pid <= 0 or pid == own_pid:
-                        continue
-                    rpid, name = _find_root_same_exe_pid(pid)
-                    if rpid and name:
-                        active[rpid] = name
+                    if pid > 0 and pid != own_pid:
+                        raw_pids.add(pid)
             finally:
-                sessions = None
+                ses = sessions = None
                 comtypes.CoUninitialize()
         except Exception:
             pass
+
+    active: dict[int, str] = {}
+    for pid in raw_pids:
+        rpid, name = _find_root_same_exe_pid(pid, cache=pid_cache)
+        if rpid and name:
+            active[rpid] = name
     return active
 
 
@@ -392,10 +418,11 @@ def get_root_pid_for_hwnd(hwnd: int) -> int:
 
 def list_capturable_windows() -> List[CapturableWindow]:
     """List visible user windows + background audio apps, sorted with active-audio apps first."""
+    pid_cache: dict[int, tuple[int, str]] = {}
     own_pid = os.getpid()
-    own_root, _ = _find_root_same_exe_pid(own_pid)
+    own_root, _ = _find_root_same_exe_pid(own_pid, cache=pid_cache)
     shell_hwnd = _user32.GetShellWindow()
-    audio_roots = _get_active_audio_root_pids()
+    audio_roots = _get_active_audio_root_pids(pid_cache=pid_cache)
 
     found: List[CapturableWindow] = []
     seen_roots: Set[int] = set()
@@ -416,7 +443,7 @@ def list_capturable_windows() -> List[CapturableWindow]:
         pid = int(pid_val.value)
         if pid <= 0 or pid == own_pid:
             return True
-        root_pid, proc_name = _find_root_same_exe_pid(pid)
+        root_pid, proc_name = _find_root_same_exe_pid(pid, cache=pid_cache)
         if not proc_name or root_pid == own_root or proc_name.lower() in _SKIP_PROCS:
             return True
         if root_pid in seen_roots:
@@ -468,6 +495,7 @@ class ProcessLoopbackCapturer:
         self._on_audio = on_audio
         self._on_error = on_error
         self._stop_event = threading.Event()
+        self._h_stop_evt = None
         self._thread: Optional[threading.Thread] = None
         self._target_pid: int = 0
         self._target_label: str = ""
@@ -521,8 +549,14 @@ class ProcessLoopbackCapturer:
 
     def stop(self) -> None:
         self._stop_event.set()
+        h_stop = self._h_stop_evt
+        if h_stop and _kernel32_prio is not None:
+            try:
+                _kernel32_prio.SetEvent(h_stop)
+            except Exception:
+                pass
         t = self._thread
-        if t is not None and t.is_alive():
+        if t is not None and t is not threading.current_thread() and t.is_alive():
             t.join(timeout=1.5)
         self._thread = None
         with self._lock:
@@ -552,6 +586,8 @@ class ProcessLoopbackCapturer:
         audio_client = None
         capture_client = None
         started = False
+        h_audio = None
+        h_stop = None
         try:
             params = AUDIOCLIENT_ACTIVATION_PARAMS()
             params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
@@ -598,20 +634,50 @@ class ProcessLoopbackCapturer:
             wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign
             wfx.cbSize = 0
 
-            stream_flags = (
+            base_flags = (
                 AUDCLNT_STREAMFLAGS_LOOPBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
             )
-            # 40ms buffer duration in 100-ns units
-            audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                stream_flags,
-                400_000,
-                0,
-                ctypes.byref(wfx),
-                None,
-            )
+            use_events = False
+            if os.name == "nt" and _kernel32_prio is not None:
+                try:
+                    h_audio = _kernel32_prio.CreateEventW(None, False, False, None)
+                    h_stop = _kernel32_prio.CreateEventW(None, True, False, None)
+                    if h_audio and h_stop:
+                        audio_client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            400_000,
+                            0,
+                            ctypes.byref(wfx),
+                            None,
+                        )
+                        audio_client.SetEventHandle(h_audio)
+                        self._h_stop_evt = h_stop
+                        if self._stop_event.is_set():
+                            _kernel32_prio.SetEvent(h_stop)
+                        use_events = True
+                except Exception:
+                    use_events = False
+                    self._h_stop_evt = None
+                    if h_audio:
+                        _kernel32_prio.CloseHandle(h_audio)
+                        h_audio = None
+                    if h_stop:
+                        _kernel32_prio.CloseHandle(h_stop)
+                        h_stop = None
+
+            if not use_events:
+                # Fallback: 40ms buffer duration in 100-ns units with stoppable wait
+                audio_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    base_flags,
+                    400_000,
+                    0,
+                    ctypes.byref(wfx),
+                    None,
+                )
 
             cap_void = audio_client.GetService(ctypes.byref(IID_IAudioCaptureClient))
             capture_client = ctypes.cast(cap_void, ctypes.POINTER(IAudioCaptureClient))
@@ -620,35 +686,42 @@ class ProcessLoopbackCapturer:
             started = True
             ready_ev.set()
 
-            poll_counter = 0
+            wait_handles = (wt.HANDLE * 2)(h_stop, h_audio) if use_events else None
+            last_pid_check = time.monotonic()
             while not self._stop_event.is_set():
                 pkt_frames = capture_client.GetNextPacketSize()
                 if pkt_frames == 0:
-                    poll_counter += 1
-                    if poll_counter >= 150:  # ~1.5s check if target app closed
-                        poll_counter = 0
+                    now_t = time.monotonic()
+                    if (now_t - last_pid_check) >= 1.5:
+                        last_pid_check = now_t
                         if not psutil.pid_exists(target_pid):
+                            with self._lock:
+                                self._running = False
                             if self._on_error:
                                 self._on_error("Выбранное окно было закрыто — трансляция остановлена.")
                             break
-                    time.sleep(0.010)
+                    if use_events and wait_handles is not None:
+                        res = _kernel32_prio.WaitForMultipleObjects(2, wait_handles, False, 500)
+                        if res == _WAIT_OBJECT_0:
+                            break
+                    else:
+                        self._stop_event.wait(0.010)
                     continue
 
-                poll_counter = 0
                 while pkt_frames > 0 and not self._stop_event.is_set():
                     data_ptr, num_frames, flags, _, _ = capture_client.GetBuffer()
+                    mono: Optional[np.ndarray] = None
                     try:
-                        if num_frames > 0:
-                            if flags & AUDCLNT_BUFFERFLAGS_SILENT:
-                                mono = np.zeros(num_frames, dtype=np.float32)
-                            else:
-                                byte_len = num_frames * wfx.nBlockAlign
-                                raw = ctypes.string_at(data_ptr, byte_len)
-                                stereo = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
-                                mono = (0.5 * (stereo[:, 0] + stereo[:, 1])).astype(np.float32)
-                            self._on_audio(mono)
+                        if num_frames > 0 and not (flags & AUDCLNT_BUFFERFLAGS_SILENT):
+                            f_ptr = ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_float))
+                            stereo = np.ctypeslib.as_array(f_ptr, shape=(num_frames, 2))
+                            mono = np.empty(num_frames, dtype=np.float32)
+                            np.add(stereo[:, 0], stereo[:, 1], out=mono)
+                            mono *= 0.5
                     finally:
                         capture_client.ReleaseBuffer(num_frames)
+                    if mono is not None:
+                        self._on_audio(mono)
                     pkt_frames = capture_client.GetNextPacketSize()
         except Exception as exc:
             msg = str(exc)
@@ -656,6 +729,8 @@ class ProcessLoopbackCapturer:
                 start_err.append(msg)
                 ready_ev.set()
             elif self._on_error and not self._stop_event.is_set():
+                with self._lock:
+                    self._running = False
                 self._on_error(msg)
         finally:
             if started and audio_client is not None:
@@ -663,6 +738,18 @@ class ProcessLoopbackCapturer:
                     audio_client.Stop()
                 except Exception:
                     pass
+            self._h_stop_evt = None
+            if _kernel32_prio is not None:
+                if h_audio:
+                    try:
+                        _kernel32_prio.CloseHandle(h_audio)
+                    except Exception:
+                        pass
+                if h_stop:
+                    try:
+                        _kernel32_prio.CloseHandle(h_stop)
+                    except Exception:
+                        pass
             # Release COM interfaces explicitly BEFORE CoUninitialize to prevent apartment crash on GC
             capture_client = None
             audio_client = None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import math
 from typing import List
 
@@ -30,13 +31,21 @@ def _high_shelf_sos(sample_rate: int, freq_hz: float, gain_db: float, q: float =
     return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
 
 
+@functools.lru_cache(maxsize=8)
+def _pv_constants(n_fft: int, hop: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    window = np.hanning(n_fft).astype(np.float32)
+    w2 = window * window
+    omega = (2.0 * np.pi * hop / float(n_fft)) * np.arange(n_fft // 2 + 1, dtype=np.float64)
+    return window, w2, omega
+
+
 def _phase_vocoder_stretch(y: np.ndarray, rate: float, n_fft: int = 1024, hop: int = 256) -> np.ndarray:
     """Fast vectorized STFT phase vocoder time-stretch (rate > 1 speeds up / shortens)."""
     arr = np.asarray(y, dtype=np.float32)
     if abs(rate - 1.0) < 1e-3 or arr.size < n_fft:
         return arr
 
-    window = np.hanning(n_fft).astype(np.float32)
+    window, w2, omega = _pv_constants(n_fft, hop)
     pad = n_fft // 2
     y_pad = np.pad(arr, (pad, pad), mode="reflect")
     n_frames = 1 + (len(y_pad) - n_fft) // hop
@@ -64,29 +73,33 @@ def _phase_vocoder_stretch(y: np.ndarray, rate: float, n_fft: int = 1024, hop: i
     ang_all = np.angle(spec).astype(np.float64)
     mag = (1.0 - frac) * mag_all[i0] + frac * mag_all[i1]
 
-    omega = (2.0 * np.pi * hop / float(n_fft)) * np.arange(spec.shape[1], dtype=np.float64)
     dphi = ang_all[i1] - ang_all[i0] - omega[None, :]
     dphi -= 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
     phase_acc = ang_all[0][None, :] + np.cumsum(omega[None, :] + dphi, axis=0)
+    two_pi = 2.0 * np.pi
+    p32 = ((phase_acc + np.pi) % two_pi - np.pi).astype(np.float32, copy=False)
 
-    out_spec = (mag * np.exp(1j * phase_acc)).astype(np.complex64, copy=False)
-    inv_frames = np.fft.irfft(out_spec, n=n_fft, axis=1).astype(np.float32) * window[None, :]
+    out_spec = np.empty(mag.shape, dtype=np.complex64)
+    out_spec.real = mag * np.cos(p32)
+    out_spec.imag = mag * np.sin(p32)
+    inv_frames = np.fft.irfft(out_spec, n=n_fft, axis=1).astype(np.float32, copy=False)
+    inv_frames *= window[None, :]
 
     out_len = (n_out_frames - 1) * hop + n_fft
     out = np.zeros(out_len, dtype=np.float32)
     norm = np.zeros(out_len, dtype=np.float32)
-    w2 = window * window
 
     if n_fft % hop == 0:
         ratio = n_fft // hop
         for k in range(ratio):
-            sub_idx = np.arange(k, n_out_frames, ratio)
-            if sub_idx.size == 0:
+            sub = inv_frames[k::ratio]
+            cnt = sub.shape[0]
+            if cnt == 0:
                 continue
             start = k * hop
-            end = start + sub_idx.size * n_fft
-            out[start:end] += inv_frames[sub_idx].ravel()
-            norm[start:end] += np.tile(w2, sub_idx.size)
+            end = start + cnt * n_fft
+            out[start:end].reshape(cnt, n_fft)[:] += sub
+            norm[start:end].reshape(cnt, n_fft)[:] += w2
     else:
         for i in range(n_out_frames):
             pos = i * hop
@@ -115,17 +128,6 @@ def _resample_pitch(audio: np.ndarray, sample_rate: int, factor: float) -> np.nd
     return resample_poly(audio, up // g, down // g).astype(np.float32, copy=False)
 
 
-def shift_pitch(audio: np.ndarray, sample_rate: int, semitones: float) -> np.ndarray:
-    """Shift pitch in semitones while preserving speech duration."""
-    if abs(semitones) < 0.05 or audio.size == 0:
-        return np.asarray(audio, dtype=np.float32)
-    semitones = float(np.clip(semitones, -8.0, 8.0))
-    factor = 2.0 ** (semitones / 12.0)
-
-    stretched = _phase_vocoder_stretch(audio, rate=1.0 / factor)
-    return _resample_pitch(stretched, sample_rate, factor)
-
-
 def apply_brightness(audio: np.ndarray, sample_rate: int, brightness: float) -> np.ndarray:
     """Apply high-shelf timbre EQ (-5..+5 -> -7.5 dB .. +7.5 dB at 3.2 kHz)."""
     if abs(brightness) < 0.1 or audio.size == 0:
@@ -138,27 +140,38 @@ def apply_brightness(audio: np.ndarray, sample_rate: int, brightness: float) -> 
 
 
 def _soft_clip(
-    audio: np.ndarray, threshold: float = 0.85, ceiling: float = 0.95
+    audio: np.ndarray,
+    threshold: float = 0.85,
+    ceiling: float = 0.95,
+    *,
+    inplace: bool = False,
 ) -> np.ndarray:
-    ax = np.abs(audio)
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    if float(arr.max()) <= threshold and float(arr.min()) >= -threshold:
+        return arr
+    ax = np.abs(arr)
     over = ax > threshold
-    if not np.any(over):
-        return audio.astype(np.float32, copy=False)
-    out = audio.astype(np.float32, copy=True)
+    out = arr if inplace else arr.copy()
     span = max(1e-4, ceiling - threshold)
-    out[over] = np.sign(out[over]) * (
+    vals = out[over]
+    out[over] = np.sign(vals) * (
         threshold + span * np.tanh((ax[over] - threshold) / span)
     )
     return out
 
 
+soft_limit = _soft_clip
+
+
 def normalize_voice_level(audio: np.ndarray, target_rms: float = 0.14) -> np.ndarray:
     if audio.size == 0:
-        return audio.astype(np.float32)
+        return audio.astype(np.float32, copy=False)
     out = np.asarray(audio, dtype=np.float32).copy()
     if not np.isfinite(out).all():
         out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
-    rms = float(np.sqrt(np.mean(out ** 2)))
+    rms = math.sqrt(float(np.dot(out, out)) / float(out.size))
     if rms > 1e-4:
         gain = min(target_rms / rms, 4.0)
         out *= gain
@@ -199,12 +212,13 @@ class StreamingLeveler:
 
         prev_gain = self.gain
         new_gain = prev_gain
-        peak = float(np.max(np.abs(arr)))
+        abs_arr = np.abs(arr)
+        peak = float(np.max(abs_arr))
         if peak > 1e-4:
             gate = 0.004
-            active = arr[np.abs(arr) >= gate]
+            active = arr[abs_arr >= gate]
             if active.size >= min(arr.size, self._min_active):
-                act_rms = float(np.sqrt(np.mean(active ** 2)))
+                act_rms = math.sqrt(float(np.dot(active, active)) / float(active.size))
                 if act_rms > 1e-4:
                     desired = (self.target_rms * 1.15) / act_rms
                     desired = min(desired, 1.40 / peak)
@@ -231,7 +245,7 @@ class StreamingLeveler:
             out = (arr * new_gain).astype(np.float32, copy=False)
 
         self.gain = new_gain
-        return _soft_clip(out, threshold=0.85, ceiling=0.95)
+        return _soft_clip(out, threshold=0.85, ceiling=0.95, inplace=True)
 
 
 def apply_voice_fx(
@@ -242,10 +256,11 @@ def apply_voice_fx(
     speed: float = 1.0,
     *,
     normalize: bool = True,
+    clip: bool = True,
 ) -> np.ndarray:
     """Apply user voice customization (fused speed + pitch + timbre EQ + optional normalization)."""
     if audio.size == 0:
-        return audio.astype(np.float32)
+        return audio.astype(np.float32, copy=False)
     out = np.asarray(audio, dtype=np.float32)
     if not np.isfinite(out).all():
         out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
@@ -266,6 +281,8 @@ def apply_voice_fx(
         return normalize_voice_level(out)
     if not np.isfinite(out).all():
         out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    if not clip:
+        return out.astype(np.float32, copy=False)
     return np.clip(out, -0.98, 0.98).astype(np.float32, copy=False)
 
 
@@ -284,7 +301,6 @@ class StreamingVoiceFx:
         brightness: float = 0.0,
         block_sec: float = 0.64,
         first_block_sec: float = 0.50,
-        overlap_sec: float = 0.06,
         xfade_sec: float = 0.03,
     ) -> None:
         self.sample_rate = max(4000, int(sample_rate))
@@ -298,10 +314,6 @@ class StreamingVoiceFx:
         self.xfade_samples = max(128, int(round(self.sample_rate * max(0.01, xfade_sec))))
         # Match raw carry window to the exact timeline span of xfade_samples after time-stretch
         carry_from_xfade = int(round(self.xfade_samples * self.speed))
-        self.overlap_samples = max(
-            carry_from_xfade,
-            min(self.block_samples // 2, int(round(self.sample_rate * max(0.02, overlap_sec)))),
-        )
         self._carry_raw_samples = min(self.block_samples // 2, carry_from_xfade)
         self._raw_buf: np.ndarray = np.zeros(0, dtype=np.float32)
         self._raw_carry: np.ndarray = np.zeros(0, dtype=np.float32)
@@ -323,6 +335,7 @@ class StreamingVoiceFx:
             brightness=self.brightness,
             speed=self.speed,
             normalize=normalize,
+            clip=normalize,
         )
 
     @staticmethod

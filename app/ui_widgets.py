@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.i18n import LANGUAGES, get_language_display_name
+from app.i18n import LANGUAGES, get_language_display_name, tr
 from app.icons import make_ui_icon, make_wave_logo_icon
 from app.theme import ThemeTokens, get_active_tokens
 
@@ -79,14 +79,12 @@ def enable_crisp_windows_fontengine() -> None:
         os.environ["QT_QPA_PLATFORM"] = "windows:fontengine=freetype"
 
 
-def apply_smooth_app_font(app: QApplication, pixel_size: int = 13, point_size: Optional[int] = None) -> None:
+def apply_smooth_app_font(app: QApplication, pixel_size: int = 13) -> None:
     """Configure crisp, rounded Inter typography with PreferNoHinting (no bytecode grid stairs)."""
     family = _ensure_bundled_inter_font()
     font = QFont(family)
     if pixel_size and pixel_size > 0:
         font.setPixelSize(int(pixel_size))
-    elif point_size:
-        font.setPointSize(int(point_size))
     font.setWeight(QFont.Weight.Normal)
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     font.setStyleStrategy(
@@ -428,7 +426,7 @@ class LiveAudioWaveWidget(QWidget):
                 self.update()
             else:
                 self._idle_skip = getattr(self, "_idle_skip", 0) + 1
-                if self._idle_skip >= 2:
+                if self._idle_skip >= 4:
                     self._idle_skip = 0
                     self.update()
 
@@ -600,8 +598,6 @@ class LiveAudioWaveWidget(QWidget):
             font.setPointSize(8)
             font.setBold(self._active)
             p.setFont(font)
-            from app.i18n import tr
-
             if self._active and self._peak_db > -55.0:
                 txt = f"{self._peak_db:.0f} {tr('unit_db')}"
                 col = QColor(t.warn if self._peak_db > -3.0 else t.ok)
@@ -633,12 +629,25 @@ def _draw_colored_model_text(
     """Draw combo text highlighting `CPU` (blue), `GPU` (green), and `RECOMMENDED` (amber/gold)."""
     painter.save()
     painter.setClipRect(rect)
+    draw_base = QFont(base_font)
+    draw_base.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    if _CPU_GPU_TOKEN_RE.search(text) is None:
+        painter.setFont(draw_base)
+        painter.setPen(base_color)
+        fm_fast = QFontMetricsF(draw_base)
+        if fm_fast.horizontalAdvance(text) > rect.width() - 4:
+            text = fm_fast.elidedText(text, Qt.TextElideMode.ElideRight, max(20.0, rect.width() - 4.0))
+        painter.drawText(
+            rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
+        painter.restore()
+        return
+
     cpu_col = QColor("#0284C7" if is_light else "#38BDF8")
     gpu_col = QColor("#059669" if is_light else "#34D399")
     rec_col = QColor("#B45309" if is_light else "#FBBF24")
-
-    draw_base = QFont(base_font)
-    draw_base.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     bold_font = QFont(draw_base)
     bold_font.setWeight(QFont.Weight.DemiBold)
     rec_font = QFont(draw_base)

@@ -33,7 +33,6 @@ from app.cpu_scheduler import get_cpu_scheduler
 
 CUDA_GRAPH_MAX_CAP = 1024
 DEFAULT_BATCH_SCHED: Tuple[int, ...] = (1, 2, 4, 6)
-DEFAULT_MAX_TOKENS_PER_CHUNK = 50
 SAFE_MAX_TOKENS_PER_CHUNK = 46
 
 _CLAUSE_BREAK_WORDS = frozenset(
@@ -91,14 +90,22 @@ def split_text_for_pocket(
         i = 0
         n = len(words)
         while i < n:
+            rem = n - i
             best = 0
-            # Linear scan handles prepare_text_prompt's <5-word space-padding cliff cleanly
-            for count in range(1, n - i + 1):
-                tlen = _prompt_tok_len(" ".join(words[i : i + count]))
-                if tlen <= max_tokens:
-                    best = count
-                elif count >= 5 and tlen > max_tokens + 6:
-                    break
+            if rem >= 5 and _prompt_tok_len(" ".join(words[i : i + 5])) <= max_tokens:
+                lo, hi = 5, rem
+                best = 5
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    if _prompt_tok_len(" ".join(words[i : i + mid])) <= max_tokens:
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+            else:
+                for count in range(1, min(4, rem) + 1):
+                    if _prompt_tok_len(" ".join(words[i : i + count])) <= max_tokens:
+                        best = count
             if best == 0:
                 word = words[i]
                 pos = 0
@@ -238,21 +245,31 @@ class FusedFlowNet(nn.Module):
         return self.final_linear(hn)
 
 
-def build_rope_tables(
+def build_rope_table_complex(
     max_len: int,
     head_dim: int,
     max_period: float = 10000.0,
     device: str | torch.device = "cpu",
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Precompute contiguous [max_len, 1, head_dim // 2] float32 cos/sin RoPE tables."""
+) -> torch.Tensor:
+    """Precompute contiguous [max_len, 1, head_dim // 2] complex64 RoPE rotation table."""
     ds = torch.arange(head_dim // 2, device=device, dtype=torch.float32)
     freqs = torch.exp(ds * (-math.log(float(max_period)) * 2.0 / float(head_dim)))
     ts = torch.arange(max_len, device=device, dtype=torch.float32).unsqueeze(1)
     angles = ts * freqs.unsqueeze(0)
-    return (
-        torch.cos(angles).unsqueeze(1).contiguous(),
-        torch.sin(angles).unsqueeze(1).contiguous(),
-    )
+    return torch.complex(torch.cos(angles), torch.sin(angles)).unsqueeze(1).contiguous()
+
+
+def _apply_rope_complex(
+    q: torch.Tensor, k: torch.Tensor, rot_c: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply complex RoPE rotation to [B, T, H, D] Q/K and return [B, H, T, D]."""
+    b, t, h_cnt, d_cnt = q.shape
+    half = d_cnt // 2
+    qc = torch.view_as_complex(q.view(b, t, h_cnt, half, 2))
+    kc = torch.view_as_complex(k.view(b, t, h_cnt, half, 2))
+    qr = torch.view_as_real(qc * rot_c).view(b, t, h_cnt, d_cnt).transpose(1, 2)
+    kr = torch.view_as_real(kc * rot_c).view(b, t, h_cnt, d_cnt).transpose(1, 2)
+    return qr, kr
 
 
 def _check_supported(model) -> bool:
@@ -299,10 +316,8 @@ class PocketFastRunner:
         self.supported = _check_supported(model)
 
         self._flow_net: Optional[nn.Module] = None
-        self._cos_flow: Optional[torch.Tensor] = None
-        self._sin_flow: Optional[torch.Tensor] = None
-        self._cos_mimi: Optional[torch.Tensor] = None
-        self._sin_mimi: Optional[torch.Tensor] = None
+        self._rot_flow: Optional[torch.Tensor] = None
+        self._rot_mimi: Optional[torch.Tensor] = None
         self._flow_max_period: float = 10000.0
         self._mimi_max_period: float = 10000.0
         self._flow_heads: int = 16
@@ -311,6 +326,8 @@ class PocketFastRunner:
         self._mimi_head_dim: int = 64
         self._scratch_kv: Optional[List[torch.Tensor]] = None
         self._scratch_cap: int = 0
+        self._scratch_mimi_kv: Optional[List[torch.Tensor]] = None
+        self._scratch_mimi_cap: int = 0
         self._mimi_conv_modules: List[Tuple[str, nn.Module]] = []
 
         # Persistent CPU worker pool (avoids per-thread MKL/oneDNN/OpenMP TLS leaks on Windows)
@@ -355,10 +372,10 @@ class PocketFastRunner:
             getattr(mimi.decoder_transformer.transformer.rope, "max_period", 10000.0)
         )
 
-        self._cos_flow, self._sin_flow = build_rope_tables(
+        self._rot_flow = build_rope_table_complex(
             4096, self._flow_head_dim, self._flow_max_period, device=self.device
         )
-        self._cos_mimi, self._sin_mimi = build_rope_tables(
+        self._rot_mimi = build_rope_table_complex(
             8192, self._mimi_head_dim, self._mimi_max_period, device=self.device
         )
 
@@ -416,17 +433,17 @@ class PocketFastRunner:
 
     def _ensure_rope_capacity(self, kind: str, required_len: int) -> None:
         if kind == "flow":
-            if self._cos_flow is None or required_len > self._cos_flow.shape[0]:
-                cur = self._cos_flow.shape[0] if self._cos_flow is not None else 0
+            if self._rot_flow is None or required_len > self._rot_flow.shape[0]:
+                cur = self._rot_flow.shape[0] if self._rot_flow is not None else 0
                 new_len = max(required_len + 256, cur * 2, 4096)
-                self._cos_flow, self._sin_flow = build_rope_tables(
+                self._rot_flow = build_rope_table_complex(
                     new_len, self._flow_head_dim, self._flow_max_period, device=self.device
                 )
         else:
-            if self._cos_mimi is None or required_len > self._cos_mimi.shape[0]:
-                cur = self._cos_mimi.shape[0] if self._cos_mimi is not None else 0
+            if self._rot_mimi is None or required_len > self._rot_mimi.shape[0]:
+                cur = self._rot_mimi.shape[0] if self._rot_mimi is not None else 0
                 new_len = max(required_len + 512, cur * 2, 8192)
-                self._cos_mimi, self._sin_mimi = build_rope_tables(
+                self._rot_mimi = build_rope_table_complex(
                     new_len, self._mimi_head_dim, self._mimi_max_period, device=self.device
                 )
 
@@ -463,24 +480,30 @@ class PocketFastRunner:
     ) -> Tuple[dict, List[torch.Tensor]]:
         conv_state = {name: mod.init_state(1, 0) for name, mod in self._mimi_conv_modules}
         n_layers = len(self.model.mimi.decoder_transformer.transformer.layers)
-        cap = max(64, mimi_seq_len + 32)
-        kv = [
-            torch.empty(
-                (2, 1, self._mimi_heads, cap, self._mimi_head_dim),
-                device=self.device,
-                dtype=dtype,
-            )
-            for _ in range(n_layers)
-        ]
-        return conv_state, kv
+        need = max(64, mimi_seq_len + 32)
+        if (
+            self._scratch_mimi_kv is None
+            or self._scratch_mimi_cap < need
+            or self._scratch_mimi_kv[0].dtype != dtype
+        ):
+            cap = max(need + 256, 2048)
+            self._scratch_mimi_kv = [
+                torch.empty(
+                    (2, 1, self._mimi_heads, cap, self._mimi_head_dim),
+                    device=self.device,
+                    dtype=dtype,
+                )
+                for _ in range(n_layers)
+            ]
+            self._scratch_mimi_cap = cap
+        return conv_state, self._scratch_mimi_kv
 
     def _graph_decode_step(
         self, cur_in: torch.Tensor, noise_in: torch.Tensor, off_t: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         fl = self.model.flow_lm
         x = fl.input_linear(cur_in)
-        rotr = self._cos_flow.index_select(0, off_t)
-        roti = self._sin_flow.index_select(0, off_t)
+        rot_c = self._rot_flow.index_select(0, off_t)
         mask = self._g_pos_k <= off_t.view(1, 1, 1, 1)
 
         for i, layer in enumerate(fl.transformer.layers):
@@ -489,27 +512,7 @@ class PocketFastRunner:
             d_cnt = attn.dim_per_head
             proj = attn.in_proj(layer.norm1(x))
             q, k, v = proj.view(1, 1, 3, h_cnt, d_cnt).unbind(dim=2)
-            qv = q.view(1, 1, h_cnt, d_cnt // 2, 2)
-            kv_ = k.view(1, 1, h_cnt, d_cnt // 2, 2)
-            qr, qi = qv[..., 0].float(), qv[..., 1].float()
-            kr, ki = kv_[..., 0].float(), kv_[..., 1].float()
-            q_dt = q.dtype
-            q = (
-                torch.stack(
-                    ((qr * rotr - qi * roti).to(q_dt), (qr * roti + qi * rotr).to(q_dt)),
-                    dim=-1,
-                )
-                .view(1, 1, h_cnt, d_cnt)
-                .transpose(1, 2)
-            )
-            k = (
-                torch.stack(
-                    ((kr * rotr - ki * roti).to(q_dt), (kr * roti + ki * rotr).to(q_dt)),
-                    dim=-1,
-                )
-                .view(1, 1, h_cnt, d_cnt)
-                .transpose(1, 2)
-            )
+            q, k = _apply_rope_complex(q, k, rot_c)
             v = v.transpose(1, 2)
 
             g_cache = self._g_kv[i]
@@ -629,7 +632,7 @@ class PocketFastRunner:
                 else:
                     target_mask = self._full_cpu_mask
                     target_prio = 0
-                if (target_mask, target_prio) != (last_mask, last_prio) or job["mask"] is not None:
+                if (target_mask, target_prio) != (last_mask, last_prio):
                     sched.pin_current_thread(target_mask, priority=target_prio)
                     last_mask = target_mask
                     last_prio = target_prio
@@ -764,7 +767,7 @@ class PocketFastRunner:
                 else:
                     target_mask = self._full_cpu_mask
                     target_prio = 0
-                if (target_mask, target_prio) != (last_mask, last_prio) or job["mask"] is not None:
+                if (target_mask, target_prio) != (last_mask, last_prio):
                     sched.pin_current_thread(target_mask, priority=target_prio)
                     last_mask = target_mask
                     last_prio = target_prio
@@ -872,11 +875,11 @@ class PocketFastRunner:
         self._off_pool = None
         self._scratch_kv = None
         self._scratch_cap = 0
+        self._scratch_mimi_kv = None
+        self._scratch_mimi_cap = 0
         self._flow_net = None
-        self._cos_flow = None
-        self._sin_flow = None
-        self._cos_mimi = None
-        self._sin_mimi = None
+        self._rot_flow = None
+        self._rot_mimi = None
         self._mimi_conv_modules = []
         self.supported = False
 
@@ -889,8 +892,7 @@ class PocketFastRunner:
         b, t, _ = x.shape
         end = offset_int + t
         self._ensure_rope_capacity("flow", end)
-        rotr = self._cos_flow[offset_int:end]
-        roti = self._sin_flow[offset_int:end]
+        rot_c = self._rot_flow[offset_int:end]
 
         if t == 1:
             mask = None
@@ -907,27 +909,7 @@ class PocketFastRunner:
             d_cnt = attn.dim_per_head
             proj = attn.in_proj(layer.norm1(x))
             q, k, v = proj.view(b, t, 3, h_cnt, d_cnt).unbind(dim=2)
-            qv = q.view(b, t, h_cnt, d_cnt // 2, 2)
-            kv_ = k.view(b, t, h_cnt, d_cnt // 2, 2)
-            qr, qi = qv[..., 0].float(), qv[..., 1].float()
-            kr, ki = kv_[..., 0].float(), kv_[..., 1].float()
-            q_dt = q.dtype
-            q = (
-                torch.stack(
-                    ((qr * rotr - qi * roti).to(q_dt), (qr * roti + qi * rotr).to(q_dt)),
-                    dim=-1,
-                )
-                .view(b, t, h_cnt, d_cnt)
-                .transpose(1, 2)
-            )
-            k = (
-                torch.stack(
-                    ((kr * rotr - ki * roti).to(q_dt), (kr * roti + ki * rotr).to(q_dt)),
-                    dim=-1,
-                )
-                .view(b, t, h_cnt, d_cnt)
-                .transpose(1, 2)
-            )
+            q, k = _apply_rope_complex(q, k, rot_c)
             v = v.transpose(1, 2)
 
             cache = kv_caches[i]
@@ -977,8 +959,7 @@ class PocketFastRunner:
 
         ctx = pt.transformer.layers[0].self_attn.context
         win_start = 0 if ctx is None else max(0, mimi_offset_int - int(ctx) + 1)
-        rotr = self._cos_mimi[mimi_offset_int:end]
-        roti = self._sin_mimi[mimi_offset_int:end]
+        rot_c = self._rot_mimi[mimi_offset_int:end]
 
         pos_q = torch.arange(mimi_offset_int, end, device=z.device, dtype=torch.long).view(
             1, 1, t, 1
@@ -995,27 +976,7 @@ class PocketFastRunner:
             d_cnt = attn.dim_per_head
             proj = attn.in_proj(layer.norm1(z))
             q, k, v = proj.view(b, t, 3, h_cnt, d_cnt).unbind(dim=2)
-            qv = q.view(b, t, h_cnt, d_cnt // 2, 2)
-            kv_ = k.view(b, t, h_cnt, d_cnt // 2, 2)
-            qr, qi = qv[..., 0].float(), qv[..., 1].float()
-            kr, ki = kv_[..., 0].float(), kv_[..., 1].float()
-            q_dt = q.dtype
-            q = (
-                torch.stack(
-                    ((qr * rotr - qi * roti).to(q_dt), (qr * roti + qi * rotr).to(q_dt)),
-                    dim=-1,
-                )
-                .view(b, t, h_cnt, d_cnt)
-                .transpose(1, 2)
-            )
-            k = (
-                torch.stack(
-                    ((kr * rotr - ki * roti).to(q_dt), (kr * roti + ki * rotr).to(q_dt)),
-                    dim=-1,
-                )
-                .view(b, t, h_cnt, d_cnt)
-                .transpose(1, 2)
-            )
+            q, k = _apply_rope_complex(q, k, rot_c)
             v = v.transpose(1, 2)
 
             cache = mimi_kv_caches[i]
@@ -1159,7 +1120,7 @@ class PocketFastRunner:
 
         sched = get_cpu_scheduler()
         alloc = sched.get_allocation(refresh=False)
-        saturated = alloc.selected_avg_load_pct >= 40.0 or alloc.avg_load_pct >= 45.0
+        saturated = alloc.is_saturated
         use_reserved_pool = sched.is_active and (
             alloc.mode == "reserve" or alloc.worker_priority >= 1
         )
@@ -1180,17 +1141,13 @@ class PocketFastRunner:
         if is_split:
             sched.set_torch_threads_override(1)
             if saturated or bool(alloc.active_game_name) or len(alloc.logical_cores) < 2:
-                # Under gaming or all-core load, let Windows schedule the 2 capped threads across
-                # the wide non-Core-0/1 pool instead of hard-pinning them to 1 busy core each.
-                gen_mask = pool_mask if sched.is_active else None
-                dec_mask = pool_mask if sched.is_active else None
+                gen_mask = pool_mask
+                dec_mask = pool_mask
             else:
                 gen_mask = 1 << alloc.logical_cores[0]
                 dec_mask = 1 << alloc.logical_cores[1]
         else:
             sched.set_torch_threads_override(min(3, max(2, alloc.num_threads)))
-            if sched.is_active:
-                sched.apply_active_compute_pool(alloc)
             pin_mask = pool_mask if sched.is_active else None
             gen_mask = pin_mask
             dec_mask = pin_mask
@@ -1301,7 +1258,10 @@ class PocketFastRunner:
             while True:
                 if cancel_check is not None and cancel_check():
                     break
-                kind, payload = res_q.get()
+                try:
+                    kind, payload = res_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
                 if kind == "c":
                     yield payload  # type: ignore[misc]
                 elif kind == "d":
@@ -1320,6 +1280,8 @@ class PocketFastRunner:
         text: str,
         batch_sched: Tuple[int, ...] = DEFAULT_BATCH_SCHED,
         cancel_check: Optional[Callable[[], bool]] = None,
+        *,
+        pre_split: bool = False,
     ) -> Iterator[torch.Tensor]:
         """Stream decoded 24 kHz mono audio chunks for `text` using the fast runner."""
         if not self.supported:
@@ -1328,13 +1290,16 @@ class PocketFastRunner:
         from pocket_tts.models.tts_model import prepare_text_prompt
 
         fl = self.model.flow_lm
-        chunks = split_text_for_pocket(
-            fl.conditioner.tokenizer,
-            text,
-            max_tokens=SAFE_MAX_TOKENS_PER_CHUNK,
-            pad_with_spaces_for_short_inputs=self.model.pad_with_spaces_for_short_inputs,
-            remove_semicolons=self.model.remove_semicolons,
-        )
+        if pre_split:
+            chunks = [text] if text and text.strip() else []
+        else:
+            chunks = split_text_for_pocket(
+                fl.conditioner.tokenizer,
+                text,
+                max_tokens=SAFE_MAX_TOKENS_PER_CHUNK,
+                pad_with_spaces_for_short_inputs=self.model.pad_with_spaces_for_short_inputs,
+                remove_semicolons=self.model.remove_semicolons,
+            )
         recommended_fae = self.model.model_recommended_frames_after_eos
 
         for chunk in chunks:

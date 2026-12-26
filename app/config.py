@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Dict, List
 
 APP_NAME = "ZhanulVoice"
-VIRTUAL_MIC_NAME = "ZhanulMicro"
 
 # When launched by ZhanulVoice.exe smart bootstrapper (`ZHANULVOICE_APP_DIR`) or directly frozen,
 # APP_DIR is the folder containing ZhanulVoice.exe, so VoiceModels/ and user_settings.json live
@@ -39,18 +38,10 @@ QWEN_MODELS_ROOT = VOICE_MODELS_ROOT / "qwen3-tts"
 QWEN_06B_MODELS_ROOT = VOICE_MODELS_ROOT / "qwen3-tts-0.6b"
 CONFIG_PATH = APP_DIR / "user_settings.json"
 
-DEFAULT_PHRASES = [
-    "Привет!",
-    "Да",
-    "Нет",
-    "Подожди секунду",
-    "Спасибо",
-    "Всё отлично",
-    "Отойду на пару минут",
-    "Погнали!",
-    "Секунду, сейчас напишу",
-    "Повтори, пожалуйста",
-]
+def _default_phrases() -> List[str]:
+    from app.i18n import get_default_phrases
+
+    return get_default_phrases("ru")
 
 
 @dataclass
@@ -89,7 +80,7 @@ class AppConfig:
     soundboard_slots: Dict[str, Dict[str, str]] = field(default_factory=dict)  # "1".."9" -> {path, name}
     stop_hotkey_mod: str = "Alt"  # "", "Alt", "Ctrl", "Shift", "`", or "A".."Z"
     stop_hotkey_digit: str = "0"  # "0".."9"
-    quick_phrases: List[str] = field(default_factory=lambda: list(DEFAULT_PHRASES))
+    quick_phrases: List[str] = field(default_factory=_default_phrases)
 
     # Custom UI Appearance & Themes
     theme_id: str = "cyber_violet"  # cyber_violet | midnight_blue | emerald_night | warm_amber | ruby_obsidian | graphite | daylight
@@ -128,7 +119,7 @@ class AppConfig:
         return cls()
 
     def save(self) -> None:
-        CONFIG_PATH.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        data = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        tmp_path = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(data, encoding="utf-8")
+        os.replace(tmp_path, CONFIG_PATH)

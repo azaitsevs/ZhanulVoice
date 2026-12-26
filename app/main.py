@@ -78,11 +78,9 @@ from app.audio_router import (
     AudioRouter,
     detect_virtual_mic_status,
     get_windows_default_capture_names,
-    isolate_kokoromicro_sessions,
     list_output_devices,
-    refresh_audio_devices,
 )
-from app.config import APP_DIR, APP_NAME, BASE_DIR, MODELS_DIR, VOICE_MODELS_ROOT, AppConfig
+from app.config import APP_DIR, APP_NAME, BASE_DIR, VOICE_MODELS_ROOT, AppConfig
 from app.cpu_scheduler import get_cpu_scheduler
 from app.i18n import (
     get_default_phrases,
@@ -164,10 +162,6 @@ class ElidedButton(QPushButton):
         super().__init__(full_text, parent)
         self._full_text = full_text
 
-    def setFullText(self, full_text: str) -> None:
-        self._full_text = full_text
-        self._apply_elide()
-
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._apply_elide()
@@ -194,7 +188,7 @@ class MicEqualizerWidget(QWidget):
         self._num_bars = max(4, int(num_bars))
         self._compact = bool(compact)
         self._levels: list[float] = [0.0] * self._num_bars
-        self._peaks: list[float] = [0.0] * self._num_bars
+        self._peaks: list[float] = [] if self._compact else [0.0] * self._num_bars
         self._peak_db: float = -60.0
         self._active: bool = False
         self._dirty: bool = True
@@ -240,14 +234,15 @@ class MicEqualizerWidget(QWidget):
                 changed = True
             self._levels[i] = nv
 
-            pk = self._peaks[i]
-            if nv >= pk:
-                npk = nv
-            else:
-                npk = max(0.0, pk - 0.028)
-            if abs(npk - pk) > 0.003:
-                changed = True
-            self._peaks[i] = npk
+            if not self._compact:
+                pk = self._peaks[i]
+                if nv >= pk:
+                    npk = nv
+                else:
+                    npk = max(0.0, pk - 0.028)
+                if abs(npk - pk) > 0.003:
+                    changed = True
+                self._peaks[i] = npk
 
         if changed or self._dirty:
             self._dirty = False
@@ -309,11 +304,12 @@ class MicEqualizerWidget(QWidget):
                 p.setBrush(grad)
                 p.drawRoundedRect(QRectF(x, by, bar_w, bh), radius, radius)
 
-            pk = self._peaks[i]
-            if not self._compact and pk > 0.04:
-                py = pad_y + area_h - max(2.0, pk * area_h)
-                p.setBrush(hot_cap_color if pk > 0.85 else cap_color)
-                p.drawRoundedRect(QRectF(x, max(pad_y, py - 1.5), bar_w, 2.0), 1.0, 1.0)
+            if not self._compact:
+                pk = self._peaks[i]
+                if pk > 0.04:
+                    py = pad_y + area_h - max(2.0, pk * area_h)
+                    p.setBrush(hot_cap_color if pk > 0.85 else cap_color)
+                    p.drawRoundedRect(QRectF(x, max(pad_y, py - 1.5), bar_w, 2.0), 1.0, 1.0)
 
         if not self._compact:
             db_rect = QRectF(w - db_reserve - 4.0, 0.0, db_reserve - 2.0, h)
@@ -349,6 +345,7 @@ class WorkerSignals(QObject):
     model_missing_prompt = Signal(str)  # engine_id missing on first launch / speak
     runtime_banner_update = Signal(bool, int, str, str, str)  # visible, pct (-1=busy), text, kind(busy|ok|warn), action(none|cancel_cuda|restart|hide)
     audio_devices_refreshed = Signal()  # PortAudio refreshed safely in mixer thread
+    win_capture_ready = Signal(str, str)  # console_cap, comm_cap from background COM query
     loopback_windows_ready = Signal(list, int)  # [(label, root_pid)], prefer_pid
     bg_audio_loaded = Signal(str, str, float)  # path, name, duration_sec (or dur < 0 on fail)
 
@@ -389,10 +386,16 @@ class KokoroChatOverlay(QDialog):
     loopback_refresh_requested = Signal()
     listen_mic_toggled = Signal(bool)
     opened_over_hwnd = Signal(int)
+    visibility_changed = Signal(bool)
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        tokens: Optional[ThemeTokens] = None,
+        arrow_png_path: str = "",
+    ):
         super().__init__(parent)
-        self._prev_hwnd: int = 0
+        t = tokens or TOKENS
         self._drag_pos = None
         self._positioned = False
         self._capture_active = False
@@ -400,9 +403,6 @@ class KokoroChatOverlay(QDialog):
         self._populated_sfx_slots: set[str] = set()
         self._text_input_mode: bool = False
         self._sfx_buttons: dict[str, QPushButton] = {}
-        self._sfx_flash_timer = QTimer(self)
-        self._sfx_flash_timer.setSingleShot(True)
-        self._sfx_flash_timer.timeout.connect(self._clear_sfx_flash)
         self._autohide_timer = QTimer(self)
         self._autohide_timer.setSingleShot(True)
         self._autohide_timer.timeout.connect(self._hide_after_sfx)
@@ -424,30 +424,30 @@ class KokoroChatOverlay(QDialog):
         self._ov_wp_fit: str = "cover"
         self._ov_wp_dim: int = 58
         self._ov_wp_blur: int = 4
-        self._ov_wp_base: str = TOKENS.bg_subtle
-        self._ov_wp_radius: int = TOKENS.radius_xl
+        self._ov_wp_base: str = t.bg_surface if t.is_light else t.bg_subtle
+        self._ov_wp_radius: int = t.radius_xl
         self._ov_wp_cache: Optional[QPixmap] = None
         self._ov_wp_key: Optional[tuple] = None
         self._ov_bg_playing: bool = False
         self._ov_lb_running: bool = False
         self._ov_mic_preview: bool = False
         self._last_ov_qss: str = ""
-        self._last_ov_icon_sig: str = ""
+        self._last_ov_icon_sig: str = f"{t.text_primary}|{t.text_secondary}|{t.danger}|{t.ok}|{t.wave_start}|{t.wave_mid}|{t.wave_end}|{t.is_light}"
 
-        arrow_png = ensure_combo_arrow_png()
-        self._last_ov_qss = build_overlay_stylesheet(arrow_png_path=arrow_png)
+        arrow_png = arrow_png_path or ensure_combo_arrow_png("#475569" if t.is_light else "#94A3B8")
+        self._last_ov_qss = build_overlay_stylesheet(t, arrow_png_path=arrow_png)
         self.setStyleSheet(self._last_ov_qss)
 
-        self._ic_play = make_ui_icon("play_outline", TOKENS.text_primary)
-        self._ic_play_white = make_ui_icon("play_outline", "#60A5FA")
-        self._ic_stop_red = make_ui_icon("stop", "#F87171")
-        self._ic_refresh = make_ui_icon("refresh", TOKENS.text_secondary)
-        self._ic_close = make_ui_icon("close", TOKENS.text_secondary)
-        self._ic_hp = make_ui_icon("headphones", TOKENS.text_secondary)
-        self._ic_hp_ok = make_ui_icon("headphones", TOKENS.ok)
-        self._ic_music = make_ui_icon("music", TOKENS.text_secondary)
-        self._ic_user = make_ui_icon("user", TOKENS.text_secondary)
-        self._ic_sparkle = make_ui_icon("sparkle", "#FFFFFF")
+        self._ic_play = make_ui_icon("play_outline", t.text_primary, t.text_disabled)
+        self._ic_play_white = make_ui_icon("play_outline", t.accent if t.is_light else "#60A5FA", t.text_disabled)
+        self._ic_stop_red = make_ui_icon("stop", t.danger, t.text_disabled)
+        self._ic_refresh = make_ui_icon("refresh", t.text_secondary, t.text_disabled)
+        self._ic_close = make_ui_icon("close", t.text_secondary, t.text_disabled)
+        self._ic_hp = make_ui_icon("headphones", t.text_secondary, t.text_disabled)
+        self._ic_hp_ok = make_ui_icon("headphones", t.ok, t.text_disabled)
+        self._ic_music = make_ui_icon("music", t.text_secondary, t.text_disabled)
+        self._ic_user = make_ui_icon("user", t.text_secondary, t.text_disabled)
+        self._ic_sparkle = make_ui_icon("sparkle", "#FFFFFF", t.text_disabled)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
@@ -645,11 +645,12 @@ class KokoroChatOverlay(QDialog):
         arrow_png_path: str = "",
         *,
         wallpaper_path: str = "",
+        wallpaper_image: Optional[QImage] = None,
         fit_mode: str = "cover",
         dim_pct: int = 58,
         blur_px: int = 4,
         card_opacity: int = 84,
-        overlay_opacity: int = 97,
+        overlay_opacity: int = 100,
         show_wallpaper: bool = False,
     ) -> None:
         self.setWindowOpacity(max(0.65, min(1.0, float(overlay_opacity) / 100.0)))
@@ -657,7 +658,9 @@ class KokoroChatOverlay(QDialog):
         wp = (wallpaper_path or "").strip() if show_wallpaper else ""
         if wp != self._ov_wp_path:
             self._ov_wp_path = wp
-            if wp and Path(wp).is_file():
+            if wallpaper_image is not None and not wallpaper_image.isNull() and wp:
+                self._ov_wp_img = wallpaper_image
+            elif wp and Path(wp).is_file():
                 img = QImage(wp)
                 if not img.isNull() and (img.width() > 1600 or img.height() > 1600):
                     img = img.scaled(
@@ -669,6 +672,8 @@ class KokoroChatOverlay(QDialog):
                 self._ov_wp_img = img
             else:
                 self._ov_wp_img = QImage()
+        elif wp and self._ov_wp_img.isNull() and wallpaper_image is not None and not wallpaper_image.isNull():
+            self._ov_wp_img = wallpaper_image
 
         self._ov_wp_fit = fit_mode
         self._ov_wp_dim = dim_pct
@@ -721,6 +726,15 @@ class KokoroChatOverlay(QDialog):
         self.wave_widget.update()
         self.ov_eq_widget.update()
         self.update()
+
+    def set_wallpaper_params(self, dim_pct: int, blur_px: int) -> None:
+        """Fast dim/blur update without re-evaluating QSS or rebuilding icons."""
+        self._ov_wp_dim = int(dim_pct)
+        self._ov_wp_blur = int(blur_px)
+        self._ov_wp_cache = None
+        self._ov_wp_key = None
+        if self.isVisible():
+            self.update()
 
     def paintEvent(self, event) -> None:
         if not self._ov_wp_img.isNull():
@@ -838,13 +852,13 @@ class KokoroChatOverlay(QDialog):
                 name = (info or {}).get("name") or Path(path).stem
                 short = name if len(name) <= 22 else name[:21] + "…"
                 btn.setText(f"[{key}] {short}")
-                btn.setObjectName("ovSfxPill")
+                if btn.objectName() != "ovSfxPill":
+                    btn.setObjectName("ovSfxPill")
                 btn.setToolTip(f"Клавиша {key}: {name}")
                 btn.setVisible(True)
             else:
                 btn.setVisible(False)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            btn.update()
 
         self._populated_sfx_slots = set(populated_keys)
         for pos, key in enumerate(populated_keys):
@@ -862,28 +876,19 @@ class KokoroChatOverlay(QDialog):
             target = "ovSfxPillFlash" if key in active_keys else "ovSfxPill"
             if btn.objectName() != target:
                 btn.setObjectName(target)
-                btn.style().unpolish(btn)
-                btn.style().polish(btn)
+                btn.update()
 
     def flash_sound_slot(self, slot_key: str, auto_dismiss: bool = False) -> None:
         btn = self._sfx_buttons.get(slot_key)
         if btn is not None and btn.isVisible():
-            btn.setObjectName("ovSfxPillFlash")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if btn.objectName() != "ovSfxPillFlash":
+                btn.setObjectName("ovSfxPillFlash")
+            btn.update()
         if auto_dismiss and self.chk_autohide.isChecked():
             # Immediately release keyboard back to game, then hide visual flash briefly after
             self._capture_active = False
             self.capture_changed.emit(False)
             self._autohide_timer.start(220)
-
-    def _clear_sfx_flash(self) -> None:
-        for btn in self._sfx_buttons.values():
-            if btn.objectName() == "ovSfxPillFlash":
-                prev = btn.property("_prevObj") or "ovSfxPill"
-                btn.setObjectName(str(prev))
-                btn.style().unpolish(btn)
-                btn.style().polish(btn)
 
     def _hide_after_sfx(self) -> None:
         if not self._capture_active:
@@ -966,8 +971,6 @@ class KokoroChatOverlay(QDialog):
 
     def popup_centered(self, prev_hwnd: int = 0) -> None:
         self._autohide_timer.stop()
-        if prev_hwnd:
-            self._prev_hwnd = prev_hwnd
         self.adjustSize()
         if not self._positioned:
             screen = QApplication.primaryScreen()
@@ -999,6 +1002,10 @@ class KokoroChatOverlay(QDialog):
         self.capture_changed.emit(False)
         self.hide()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.visibility_changed.emit(True)
+
     def hideEvent(self, event) -> None:
         self._topmost_timer.stop()
         self._set_text_input_mode(False)
@@ -1006,6 +1013,7 @@ class KokoroChatOverlay(QDialog):
             self._capture_active = False
             self.capture_changed.emit(False)
         super().hideEvent(event)
+        self.visibility_changed.emit(False)
 
     @Slot(str, str)
     def handle_hook_key(self, action: str, payload: str) -> None:
@@ -1131,21 +1139,26 @@ class KokoroChatOverlay(QDialog):
 
 
 class KokoroMainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(
+        self,
+        config: Optional[AppConfig] = None,
+        tokens: Optional[ThemeTokens] = None,
+    ):
         super().__init__()
-        self.config = AppConfig.load()
+        self.config = config if config is not None else AppConfig.load()
         self.cpu_scheduler = get_cpu_scheduler()
         self.cpu_scheduler.register_protected_current_thread()
         self.cpu_scheduler.configure(
             compute_device=self.config.compute_device,
             mode=self.config.cpu_smart_mode,
         )
-        detected = set_language(self.config.ui_language)
-        if not self.config.ui_language:
-            self.config.ui_language = detected
-            if is_default_phrases_list(self.config.quick_phrases):
-                self.config.quick_phrases = get_default_phrases(detected)
-            self.config.save()
+        if config is None or not self.config.ui_language:
+            detected = set_language(self.config.ui_language)
+            if not self.config.ui_language:
+                self.config.ui_language = detected
+                if is_default_phrases_list(self.config.quick_phrases):
+                    self.config.quick_phrases = get_default_phrases(detected)
+                self.config.save()
         self.kokoro_engine = KokoroRuEngine()
         self.piper_engine = PiperOnnxEngine()
         self.pocket_engine = PocketRuEngine()
@@ -1185,21 +1198,24 @@ class KokoroMainWindow(QMainWindow):
         self._last_lb_running: Optional[bool] = None
         self._lb_started_at: float = 0.0
         self._lb_last_audio_at: float = 0.0
-        self._theme_tokens: ThemeTokens = resolve_theme_tokens(
-            self.config.theme_id,
-            self.config.custom_accent,
-            self.config.ui_font_size,
-            self.config.ui_radius_scale,
-        )
-        set_active_tokens(self._theme_tokens)
+        if tokens is None:
+            self._theme_tokens: ThemeTokens = resolve_theme_tokens(
+                self.config.theme_id,
+                self.config.custom_accent,
+                self.config.ui_font_size,
+                self.config.ui_radius_scale,
+            )
+            set_active_tokens(self._theme_tokens)
+        else:
+            self._theme_tokens = tokens
         self._theme_preset_btns: dict[str, QPushButton] = {}
         self._appearance_syncing: bool = False
         _qapp = QApplication.instance()
         self._last_main_qss: str = _qapp.styleSheet() if _qapp is not None else ""
         self._last_icon_sig: str = ""
         self._last_font_size: int = int(self.config.ui_font_size)
-        self._isolate_lock = threading.Lock()
         self._lb_scan_lock = threading.Lock()
+        self._lb_pending_autostart: str = ""
         self._device_switch_lock = threading.Lock()
         self._cuda_cancel_event = threading.Event()
         self._cuda_installing = False
@@ -1207,6 +1223,7 @@ class KokoroMainWindow(QMainWindow):
         self._rt_action_mode = "none"
         self._cached_vmic_status = (False, None, None)
         self._cached_win_capture = ("", "")
+        self._last_mic_banner_sig: Optional[tuple] = None
         self._mic_fix_mode = ""
 
         self._qss_debounce_timer = QTimer(self)
@@ -1240,14 +1257,19 @@ class KokoroMainWindow(QMainWindow):
 
         self._sfx_slot_widgets: dict[str, dict[str, QWidget]] = {}
         self._sfx_durations: dict[str, float] = {}
-        self._sfx_card_flash_timers: dict[str, QTimer] = {}
         self._active_sfx_slots: set[str] = set()
         self._sfx_started_at: float = 0.0
         self._downloading_model: bool = False
         self._capturing_overlay_hotkey: bool = False
         self._tr_field_labels: list[tuple[QLabel, str]] = []
 
-        self.quick_overlay = KokoroChatOverlay()
+        self.quick_overlay = KokoroChatOverlay(
+            tokens=self._theme_tokens,
+            arrow_png_path=ensure_combo_arrow_png(
+                "#475569" if self._theme_tokens.is_light else "#94A3B8"
+            ),
+        )
+        self.quick_overlay.visibility_changed.connect(lambda _v: self._sync_active_timers())
         self.quick_overlay.speak_requested.connect(
             lambda txt: self.enqueue_speech(txt, source="Оверлей")
         )
@@ -1270,7 +1292,6 @@ class KokoroMainWindow(QMainWindow):
         self._build_ui()
         self._setup_tray()
         self._connect_signals()
-        self._refresh_models_ui()
         self._refresh_audio_ui()
         self._refresh_soundboard_ui()
         self._apply_appearance(save=False)
@@ -1313,30 +1334,16 @@ class KokoroMainWindow(QMainWindow):
         )
         self.watcher.start()
 
-        # Keep ZhanulMicro Input strictly isolated from other PC apps (non-overlapping guard)
-        def _run_isolate_once() -> None:
-            if not self._isolate_lock.acquire(blocking=False):
-                return
-            def _worker() -> None:
-                try:
-                    isolate_kokoromicro_sessions()
-                finally:
-                    self._isolate_lock.release()
-            threading.Thread(target=_worker, daemon=True).start()
-
-        QTimer.singleShot(800, _run_isolate_once)
-
-        # Periodic UI sync for bg playback & stop-button availability
+        # Periodic UI sync for bg playback & stop-button availability (visibility-gated)
         self._bg_ui_timer = QTimer(self)
         self._bg_ui_timer.setInterval(350)
         self._bg_ui_timer.timeout.connect(self._on_periodic_ui_sync)
-        self._bg_ui_timer.start()
 
-        # 30 FPS live spectrum equalizer timer (skips work when window is hidden/minimized)
+        # 30 FPS live spectrum equalizer timer (visibility-gated)
         self._eq_timer = QTimer(self)
         self._eq_timer.setInterval(33)
         self._eq_timer.timeout.connect(self._on_eq_tick)
-        self._eq_timer.start()
+        self._sync_active_timers()
 
     # =========================================================================
     # UI Construction (Clean Voice-Cockpit Hierarchy on Shared Theme Tokens)
@@ -1411,7 +1418,7 @@ class KokoroMainWindow(QMainWindow):
         self.mic_dot.setStyleSheet(status_dot_style("warn"))
         mic_top.addWidget(self.mic_dot)
 
-        self.mic_status_label = QLabel("Проверка виртуального микрофона…")
+        self.mic_status_label = QLabel(tr("mic_checking"))
         self.mic_status_label.setMinimumWidth(0)
         self.mic_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         mic_top.addWidget(self.mic_status_label, 1)
@@ -2069,8 +2076,6 @@ class KokoroMainWindow(QMainWindow):
         self.btn_rescan_models = QPushButton("")
         self.btn_rescan_models.setObjectName("iconBtn")
         self.btn_rescan_models.setIcon(self._ui_icons["refresh"])
-        if hasattr(self, "btn_reset_overlay_hotkey"):
-            self.btn_reset_overlay_hotkey.setIcon(self._ui_icons["refresh"])
         self.btn_rescan_models.setIconSize(QSize(15, 15))
         self.btn_rescan_models.setFixedSize(30, 30)
         self.btn_rescan_models.setAccessibleName("Обновить список моделей и голосов")
@@ -2163,9 +2168,6 @@ class KokoroMainWindow(QMainWindow):
         self._cpu_ui_timer = QTimer(self)
         self._cpu_ui_timer.setInterval(2000)
         self._cpu_ui_timer.timeout.connect(self._refresh_cpu_smart_label)
-        if self.config.compute_device == "cpu":
-            self._cpu_ui_timer.start()
-            self._refresh_cpu_smart_label()
 
         # Row 2: Voice
         lbl_voice = QLabel(tr("lbl_voice"))
@@ -3092,8 +3094,6 @@ class KokoroMainWindow(QMainWindow):
                 self.act_tray_quit.setText(tr("menu_quit"))
             if hasattr(self, "btn_rt_guide"):
                 self.btn_rt_guide.setText(tr("rt_btn_guide"))
-            if hasattr(self, "level_meter"):
-                self.level_meter.update()
             if hasattr(self, "lb_wave_widget"):
                 self.lb_wave_widget.update()
             if hasattr(self, "tray"):
@@ -3156,7 +3156,7 @@ class KokoroMainWindow(QMainWindow):
     @Slot()
     def _on_pick_custom_accent(self) -> None:
         initial = QColor(self.config.custom_accent or self._theme_tokens.accent)
-        col = QColorDialog.getColor(initial, self, "Выберите цвет акцента")
+        col = QColorDialog.getColor(initial, self, tr("dlg_pick_accent"))
         if not col.isValid():
             return
         self.config.custom_accent = col.name().upper()
@@ -3177,9 +3177,9 @@ class KokoroMainWindow(QMainWindow):
             start_dir = str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Выберите фоновую картинку",
+            tr("dlg_pick_wallpaper"),
             start_dir,
-            "Изображения (*.png *.jpg *.jpeg *.webp *.bmp);;Все файлы (*.*)",
+            tr("filter_images"),
         )
         if not path:
             return
@@ -3214,16 +3214,9 @@ class KokoroMainWindow(QMainWindow):
             scrim_color=t.bg_canvas,
         )
         if self.config.bg_image_in_overlay:
-            self.quick_overlay.apply_theme(
-                t,
-                arrow_png_path=ensure_combo_arrow_png("#475569" if t.is_light else "#94A3B8"),
-                wallpaper_path=self.config.bg_image_path,
-                fit_mode=self.config.bg_image_fit,
-                dim_pct=self.config.bg_image_dim,
-                blur_px=self.config.bg_image_blur,
-                card_opacity=self.config.bg_card_opacity,
-                overlay_opacity=self.config.overlay_opacity,
-                show_wallpaper=True,
+            self.quick_overlay.set_wallpaper_params(
+                self.config.bg_image_dim,
+                self.config.bg_image_blur,
             )
         self._save_timer.start()
 
@@ -3272,7 +3265,7 @@ class KokoroMainWindow(QMainWindow):
         self.config.bg_image_in_overlay = False
         self.config.ui_font_size = 13
         self.config.ui_radius_scale = "normal"
-        self.config.overlay_opacity = 97
+        self.config.overlay_opacity = 100
         self._sync_appearance_controls()
         self._apply_appearance(save=True)
 
@@ -3496,6 +3489,7 @@ class KokoroMainWindow(QMainWindow):
                 self._theme_tokens,
                 arrow_png_path=ensure_combo_arrow_png("#475569" if self._theme_tokens.is_light else "#94A3B8"),
                 wallpaper_path=self.config.bg_image_path,
+                wallpaper_image=self._root_widget.source_image if self.config.bg_image_in_overlay else None,
                 fit_mode=self.config.bg_image_fit,
                 dim_pct=self.config.bg_image_dim,
                 blur_px=self.config.bg_image_blur,
@@ -3585,6 +3579,7 @@ class KokoroMainWindow(QMainWindow):
         self.signals.loopback_error.connect(self._on_loopback_error)
         self.signals.model_download_done.connect(self._on_model_download_done)
         self.signals.audio_devices_refreshed.connect(self._refresh_audio_ui)
+        self.signals.win_capture_ready.connect(self._on_win_capture_ready)
         self.signals.loopback_windows_ready.connect(self._apply_loopback_windows)
         self.signals.bg_audio_loaded.connect(self._on_bg_audio_loaded)
 
@@ -3681,12 +3676,6 @@ class KokoroMainWindow(QMainWindow):
             new_active = {slot_key}
         self._set_active_sfx_slots(new_active)
 
-    def _restore_sfx_card_style(self, slot_key: str) -> None:
-        if slot_key in self._active_sfx_slots:
-            new_active = set(self._active_sfx_slots)
-            new_active.discard(slot_key)
-            self._set_active_sfx_slots(new_active)
-
     def _on_pick_sfx_slot(self, slot_key: str) -> None:
         prev = (self.config.soundboard_slots.get(slot_key) or {}).get("path", "")
         start_dir = str(Path(prev).parent if prev and Path(prev).exists() else Path.home())
@@ -3751,26 +3740,30 @@ class KokoroMainWindow(QMainWindow):
         self._sync_router_settings()
         overlap = self.config.soundboard_overlap
 
-        def _trigger() -> None:
+        self._sfx_started_at = time.monotonic()
+        if self.router.is_sfx_cached(path):
             try:
                 _, dur = self.router.play_sfx(path, overlap=overlap)
-                self.signals.sfx_preloaded.emit(slot_key, dur)
+                if slot_key not in self._sfx_durations:
+                    self._on_sfx_preloaded(slot_key, dur)
             except Exception as exc:
                 print(f"[Soundboard] Play error on slot {slot_key}: {exc}")
+        else:
+            def _trigger() -> None:
+                try:
+                    _, dur = self.router.play_sfx(path, overlap=overlap)
+                    self.signals.sfx_preloaded.emit(slot_key, dur)
+                except Exception as exc:
+                    print(f"[Soundboard] Play error on slot {slot_key}: {exc}")
 
-        self._sfx_started_at = time.monotonic()
-        threading.Thread(target=_trigger, daemon=True).start()
+            threading.Thread(target=_trigger, daemon=True).start()
         self._flash_soundboard_card(slot_key)
         self._update_stop_availability()
         ts = datetime.now().strftime("%H:%M:%S")
         self.quick_overlay.add_chat_line(f"[{ts}] ► [{slot_key}] {name}")
         self.quick_overlay.set_status(True, f"► [{slot_key}] {name}")
-        self.quick_overlay.flash_sound_slot(slot_key, auto_dismiss=from_overlay)
-
-    @Slot()
-    def _stop_soundboard(self) -> None:
-        self.router.stop_sfx()
-        self._set_active_sfx_slots(set())
+        if from_overlay:
+            self.quick_overlay.flash_sound_slot(slot_key, auto_dismiss=True)
 
     @Slot()
     def _stop_all_mic_audio(self) -> None:
@@ -3788,10 +3781,47 @@ class KokoroMainWindow(QMainWindow):
     # Per-Window Audio Broadcast (WASAPI Process Loopback)
     # =========================================================================
 
+    def _sync_active_timers(self) -> None:
+        win_vis = self.isVisible() and not self.isMinimized()
+        ov_vis = hasattr(self, "quick_overlay") and self.quick_overlay.isVisible()
+        any_vis = win_vis or ov_vis
+
+        if hasattr(self, "_eq_timer"):
+            if any_vis:
+                if not self._eq_timer.isActive():
+                    self._eq_timer.start()
+            else:
+                if self._eq_timer.isActive():
+                    self._eq_timer.stop()
+                self.router.set_meter_enabled(False)
+
+        if hasattr(self, "_bg_ui_timer"):
+            if any_vis:
+                if not self._bg_ui_timer.isActive():
+                    self._bg_ui_timer.start()
+                    self._on_periodic_ui_sync()
+            elif self._bg_ui_timer.isActive():
+                self._bg_ui_timer.stop()
+
+        if hasattr(self, "_cpu_ui_timer"):
+            want_cpu = (
+                win_vis
+                and hasattr(self, "tabs")
+                and self.tabs.currentIndex() == 2
+                and self.config.compute_device == "cpu"
+            )
+            if want_cpu:
+                if not self._cpu_ui_timer.isActive():
+                    self._cpu_ui_timer.start()
+                    self._refresh_cpu_smart_label()
+            elif self._cpu_ui_timer.isActive():
+                self._cpu_ui_timer.stop()
+
     @Slot(int)
     def _on_tab_changed(self, idx: int) -> None:
         if idx == 3 and not self.router.loopback_running:
             self._refresh_loopback_windows()
+        self._sync_active_timers()
 
     @Slot(int)
     def _on_overlay_opened_over_hwnd(self, hwnd: int) -> None:
@@ -3810,11 +3840,8 @@ class KokoroMainWindow(QMainWindow):
             self.quick_overlay.set_status(False, tr("status_lb_stopped"))
             return
         if pid <= 0:
-            self._refresh_loopback_windows()
-            pid = int(self.quick_overlay.lb_combo.currentData() or 0)
-            label = self.quick_overlay.lb_combo.currentText().lstrip("● ").strip()
-        if pid <= 0:
             self.quick_overlay.set_status(False, tr("status_lb_no_window"))
+            self._refresh_loopback_windows(auto_start="overlay")
             return
         idx = self.lb_window_combo.findData(pid)
         if idx >= 0:
@@ -3841,10 +3868,17 @@ class KokoroMainWindow(QMainWindow):
             self._on_listen_mic_toggled(checked)
 
     @Slot()
-    def _refresh_loopback_windows(self, prefer_pid: int = 0, prefer_hwnd: int = 0) -> None:
+    def _refresh_loopback_windows(
+        self,
+        prefer_pid: int = 0,
+        prefer_hwnd: int = 0,
+        auto_start: str = "",
+    ) -> None:
         """Scan desktop audio windows on a background thread so opening overlay (`) never stalls UI."""
         if not hasattr(self, "lb_window_combo"):
             return
+        if auto_start:
+            self._lb_pending_autostart = auto_start
         if not self._lb_scan_lock.acquire(blocking=False):
             return
 
@@ -3882,17 +3916,30 @@ class KokoroMainWindow(QMainWindow):
         self.lb_window_combo.blockSignals(False)
         selected = int(self.lb_window_combo.currentData() or 0)
         self.quick_overlay.sync_loopback_windows(items, selected_pid=selected)
+        pending = self._lb_pending_autostart
+        if pending:
+            self._lb_pending_autostart = ""
+            if not self.router.loopback_running:
+                if selected > 0:
+                    lbl = self.lb_window_combo.currentText().lstrip("● ").strip()
+                    if pending == "overlay":
+                        self._on_overlay_loopback_toggle(selected, lbl)
+                    elif pending == "main":
+                        self._start_loopback_now()
+                elif pending == "overlay":
+                    self.quick_overlay.set_status(False, tr("status_lb_no_window"))
+                elif pending == "main":
+                    self.lb_state_label.setText(tr("ov_no_windows"))
+                    self.lb_state_label.setStyleSheet(status_text_style("warn"))
 
     @Slot()
     def _start_loopback_now(self) -> None:
         pid = int(self.lb_window_combo.currentData() or 0)
         if pid <= 0:
-            self._refresh_loopback_windows()
-            pid = int(self.lb_window_combo.currentData() or 0)
-            if pid <= 0:
-                self.lb_state_label.setText(tr("ov_no_windows"))
-                self.lb_state_label.setStyleSheet(status_text_style("warn"))
-                return
+            self.lb_state_label.setText(tr("ov_no_windows"))
+            self.lb_state_label.setStyleSheet(status_text_style("warn"))
+            self._refresh_loopback_windows(auto_start="main")
+            return
         label = self.lb_window_combo.currentText().lstrip("● ").strip()
         self._sync_router_settings()
         try:
@@ -4237,11 +4284,37 @@ class KokoroMainWindow(QMainWindow):
     # Audio & Models Management
     # =========================================================================
 
+    @Slot(str, str)
+    def _on_win_capture_ready(self, console_cap: str, comm_cap: str) -> None:
+        self._cached_win_capture = (console_cap, comm_cap)
+        self._update_mic_banner_status()
+
     def _update_mic_banner_status(self) -> None:
         if not hasattr(self, "mic_banner"):
             return
         installed, playback_dev, capture_name = self._cached_vmic_status
         console_cap, comm_cap = self._cached_win_capture
+        t = self._theme_tokens
+        sig = (
+            bool(installed),
+            playback_dev.name if playback_dev else "",
+            capture_name or "",
+            (self.config.mic_device or "").strip(),
+            console_cap,
+            comm_cap,
+            self.btn_mic_help.isChecked(),
+            get_language(),
+            t.accent,
+            t.is_light,
+        )
+        if sig == self._last_mic_banner_sig:
+            return
+        self._last_mic_banner_sig = sig
+
+        prev_banner_obj = self.mic_banner.objectName()
+        prev_setup_obj = self.btn_setup_mic.objectName()
+        prev_fix_obj = self.btn_fix_mic_route.objectName()
+
         if installed and playback_dev and capture_name:
             cfg_mic = (self.config.mic_device or "").strip()
             expected_out = playback_dev.name.strip().lower()
@@ -4295,9 +4368,15 @@ class KokoroMainWindow(QMainWindow):
             self.btn_setup_mic.setText(tr("btn_install_mic"))
             self._mic_fix_mode = ""
             self.btn_fix_mic_route.setVisible(False)
-        for widget in (self.mic_banner, self.btn_setup_mic, self.btn_fix_mic_route):
-            widget.style().unpolish(widget)
-            widget.style().polish(widget)
+
+        for widget, prev_obj in (
+            (self.mic_banner, prev_banner_obj),
+            (self.btn_setup_mic, prev_setup_obj),
+            (self.btn_fix_mic_route, prev_fix_obj),
+        ):
+            if widget.objectName() != prev_obj:
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
 
     @Slot()
     def _on_fix_mic_route_clicked(self) -> None:
@@ -4312,7 +4391,15 @@ class KokoroMainWindow(QMainWindow):
     def _refresh_audio_ui(self) -> None:
         outputs = list_output_devices()
         self._cached_vmic_status = detect_virtual_mic_status()
-        self._cached_win_capture = get_windows_default_capture_names()
+
+        def _query_win_capture() -> None:
+            try:
+                c_name, comm_name = get_windows_default_capture_names()
+                self.signals.win_capture_ready.emit(str(c_name or ""), str(comm_name or ""))
+            except Exception:
+                pass
+
+        threading.Thread(target=_query_win_capture, daemon=True).start()
 
         self.mic_device_combo.blockSignals(True)
         self.monitor_device_combo.blockSignals(True)
@@ -4351,8 +4438,6 @@ class KokoroMainWindow(QMainWindow):
         bat = APP_DIR / "setup_zhanulmicro.bat"
         if not bat.exists():
             bat = BASE_DIR / "setup_zhanulmicro.bat"
-        if not bat.exists():
-            bat = BASE_DIR / "setup_kokoromicro.bat"
         if not bat.exists():
             QMessageBox.warning(self, "Ошибка", f"Не найден файл {bat}")
             return
@@ -4455,8 +4540,8 @@ class KokoroMainWindow(QMainWindow):
         removed = PocketRuEngine.delete_all_cloned_voices()
         self.pocket_engine.clear_voice_cache()
         self._clear_fx_phrase_cache()
-        self.qwen_06b_engine._prompt_cache.clear()
-        self.qwen_engine._prompt_cache.clear()
+        self.qwen_06b_engine.clear_voice_cache()
+        self.qwen_engine.clear_voice_cache()
         self._refresh_models_ui()
         self.signals.speech_state.emit(False, tr("status_deleted_clones", count=removed))
 
@@ -4489,7 +4574,7 @@ class KokoroMainWindow(QMainWindow):
             self.engine_combo.setCurrentIndex(idx)
         self.engine_combo.blockSignals(False)
 
-    def _prompt_and_download_model(self, engine_id: str, *, allow_later_label: bool = False) -> bool:
+    def _prompt_and_download_model(self, engine_id: str) -> bool:
         """Show a dark localized prompt to download an official HuggingFace model into VoiceModels/."""
         if self._downloading_model:
             return False
@@ -4510,10 +4595,7 @@ class KokoroMainWindow(QMainWindow):
             )
         )
         btn_dl = msg.addButton(tr("btn_download"), QMessageBox.ButtonRole.AcceptRole)
-        btn_cancel = msg.addButton(
-            tr("btn_later") if allow_later_label else tr("btn_cancel"),
-            QMessageBox.ButtonRole.RejectRole,
-        )
+        btn_cancel = msg.addButton(tr("btn_cancel"), QMessageBox.ButtonRole.RejectRole)
         msg.setDefaultButton(btn_dl)
         msg.setEscapeButton(btn_cancel)
         style_dialog_chrome(msg)
@@ -4629,8 +4711,6 @@ class KokoroMainWindow(QMainWindow):
     @Slot()
     def _show_gpu_manual_guide(self) -> None:
         """Open a dark Cyber Violet dialog with direct links, proxy/mirror tips & copyable commands."""
-        from app.i18n import get_language
-
         is_ru = get_language() == "ru"
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
         cmds = self._build_gpu_manual_commands()
@@ -4813,9 +4893,9 @@ class KokoroMainWindow(QMainWindow):
         except Exception:
             pass
         if getattr(sys, "frozen", False):
-            cmd = [sys.executable, *sys.argv[1:]]
+            cmd = [sys.executable, *[a for a in sys.argv[1:] if a != "--restarted"], "--restarted"]
         else:
-            cmd = [sys.executable, "-X", "utf8", "-m", "app.main"]
+            cmd = [sys.executable, "-X", "utf8", "-m", "app.main", "--restarted"]
         self._force_quit = True
         self._quit_app()
         try:
@@ -4982,13 +5062,8 @@ class KokoroMainWindow(QMainWindow):
         self._save_timer.start()
         self.cpu_scheduler.configure(compute_device=dev, mode=self.config.cpu_smart_mode)
         if hasattr(self, "cpu_smart_panel"):
-            is_cpu = dev == "cpu"
-            self.cpu_smart_panel.setVisible(is_cpu)
-            if is_cpu:
-                self._cpu_ui_timer.start()
-                self._refresh_cpu_smart_label()
-            else:
-                self._cpu_ui_timer.stop()
+            self.cpu_smart_panel.setVisible(dev == "cpu")
+            self._sync_active_timers()
         label = "GPU CUDA" if dev == "gpu" else "CPU"
         self.signals.engine_status.emit(tr("status_switching_dev", dev=label), False)
 
@@ -5181,9 +5256,6 @@ class KokoroMainWindow(QMainWindow):
         self.config.overlay_auto_hide = checked
         self.config.save()
 
-    def _toggle_steam_watcher(self) -> None:
-        self.chk_steam.setChecked(not self.chk_steam.isChecked())
-
     def _on_tray_steam_toggled(self, checked: bool) -> None:
         self.chk_steam.setChecked(checked)
 
@@ -5245,8 +5317,10 @@ class KokoroMainWindow(QMainWindow):
         # Lower thread priority only when a game is running so startup loads at full speed
         try:
             if self.cpu_scheduler.get_allocation(refresh=False).active_game_name:
-                k32 = ctypes.windll.kernel32
-                k32.SetThreadPriority(k32.GetCurrentThread(), -1)  # THREAD_PRIORITY_BELOW_NORMAL
+                self.cpu_scheduler.pin_current_thread(
+                    self.cpu_scheduler._full_mask,
+                    priority=-1,
+                )
         except Exception:
             pass
         try:
@@ -5471,11 +5545,6 @@ class KokoroMainWindow(QMainWindow):
                             tr("engine_ready", name="Kokoro-RU", dev=self.kokoro_engine.active_provider),
                             True,
                         )
-                    else:
-                        if not self._is_playing:
-                            self.signals.speech_state.emit(True, tr("status_waiting_model"))
-                        while not eng.is_ready and not self._is_cancelled(gen):
-                            time.sleep(0.1)
 
                 if self._is_cancelled(gen):
                     continue
@@ -5493,7 +5562,10 @@ class KokoroMainWindow(QMainWindow):
                 eng_provider = getattr(eng, "active_provider", "CPU")
 
                 cancel_fn = lambda g=gen: self._is_cancelled(g)
-                with self.cpu_scheduler.inference_guard(provider=eng_provider):
+                with self.cpu_scheduler.inference_guard(
+                    provider=eng_provider,
+                    max_torch_threads=3 if eng is self.pocket_engine else None,
+                ):
                     if eng is self.pocket_engine and (need_fx or need_speed_fx):
                         fx_key = None
                         if len(text) <= 120:
@@ -5828,6 +5900,7 @@ class KokoroMainWindow(QMainWindow):
         self.router.shutdown()
         if hasattr(self, "tray"):
             self.tray.hide()
+        _release_single_instance_mutex()
         QApplication.quit()
 
     def showEvent(self, event) -> None:
@@ -5837,6 +5910,11 @@ class KokoroMainWindow(QMainWindow):
             is_light=self._theme_tokens.is_light,
             border_hex=self._theme_tokens.border_default,
         )
+        self._sync_active_timers()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._sync_active_timers()
 
     def _overlay_hotkey_text(self) -> str:
         return format_hotkey_label(
@@ -5933,8 +6011,10 @@ class KokoroMainWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
-        if hasattr(self, "title_bar") and event.type() == event.Type.WindowStateChange:
-            self.title_bar.sync_maximize_icon()
+        if event.type() == event.Type.WindowStateChange:
+            if hasattr(self, "title_bar"):
+                self.title_bar.sync_maximize_icon()
+            self._sync_active_timers()
         if event.type() == event.Type.WindowDeactivate:
             self._cancel_overlay_hotkey_capture()
 
@@ -5955,6 +6035,8 @@ def _acquire_single_instance_mutex() -> bool:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
         handle = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX_NAME)
         last_err = ctypes.get_last_error()
         if not handle:
@@ -5966,6 +6048,22 @@ def _acquire_single_instance_mutex() -> bool:
         return True
     except Exception:
         return True
+
+
+def _release_single_instance_mutex() -> None:
+    """Release the single-instance Win32 mutex cleanly on quit/restart."""
+    global _SINGLE_INSTANCE_MUTEX_HANDLE
+    handle = _SINGLE_INSTANCE_MUTEX_HANDLE
+    if not handle:
+        return
+    _SINGLE_INSTANCE_MUTEX_HANDLE = None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -5990,6 +6088,12 @@ def main() -> None:
 
     # Strict OS-level single-instance gate BEFORE constructing QApplication/MainWindow
     is_primary = _acquire_single_instance_mutex()
+    if not is_primary and "--restarted" in sys.argv:
+        for _ in range(15):
+            time.sleep(0.1)
+            is_primary = _acquire_single_instance_mutex()
+            if is_primary:
+                break
 
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
@@ -6054,7 +6158,7 @@ def main() -> None:
         pass
 
     app.setWindowIcon(make_qicon("active"))
-    window = KokoroMainWindow()
+    window = KokoroMainWindow(config=_boot_cfg, tokens=_boot_tokens)
 
     QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
     server = QLocalServer(window)

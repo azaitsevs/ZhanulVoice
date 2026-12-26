@@ -5,7 +5,7 @@ import gc
 import os
 import threading
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Tuple
 
 import numpy as np
 
@@ -170,11 +170,3 @@ def process_russian_stress(text: str, skip_regex: str = r"[^\w\s]") -> str:
         while len(_STRESS_CACHE) > _STRESS_CACHE_MAX:
             _STRESS_CACHE.popitem(last=False)
     return result
-
-
-def unload_shared_ruaccent() -> None:
-    """Release the shared RUAccent singleton from RAM."""
-    global _ACCENT
-    with _LOAD_LOCK:
-        _ACCENT = None
-        gc.collect()

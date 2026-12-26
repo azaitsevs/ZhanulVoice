@@ -14,6 +14,8 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
+from app.voice_fx import soft_limit
+
 try:
     import soxr as _soxr
 except ImportError:
@@ -51,6 +53,52 @@ def _is_virtual_mic_capture_name(name: str) -> bool:
     )
 
 
+def _restore_endpoint_unity(raw, comtypes_mod, epv_cls) -> bool:
+    """Unmute and restore virtual-mic endpoint master volume to 100% (0.0 dB)."""
+    epv = None
+    changed = False
+    try:
+        epv = raw.Activate(
+            epv_cls._iid_, comtypes_mod.CLSCTX_ALL, None
+        ).QueryInterface(epv_cls)
+        if epv.GetMute():
+            epv.SetMute(0, None)
+            changed = True
+        if epv.GetMasterVolumeLevelScalar() < 0.98:
+            epv.SetMasterVolumeLevelScalar(1.0, None)
+            changed = True
+    except Exception:
+        pass
+    finally:
+        epv = None
+    return changed
+
+
+def _restore_capture_sessions_unity(raw, comtypes_mod, mgr_cls, sav_cls) -> bool:
+    """Unmute and restore all capture sessions on virtual-mic endpoint to 100%."""
+    mgr = enum = ctl = sav = None
+    changed = False
+    try:
+        mgr = raw.Activate(
+            mgr_cls._iid_, comtypes_mod.CLSCTX_ALL, None
+        ).QueryInterface(mgr_cls)
+        enum = mgr.GetSessionEnumerator()
+        for i in range(enum.GetCount()):
+            ctl = enum.GetSession(i)
+            sav = ctl.QueryInterface(sav_cls)
+            if sav.GetMute():
+                sav.SetMute(0, None)
+                changed = True
+            if sav.GetMasterVolume() < 0.98:
+                sav.SetMasterVolume(1.0, None)
+                changed = True
+    except Exception:
+        pass
+    finally:
+        mgr = enum = ctl = sav = None
+    return changed
+
+
 def isolate_kokoromicro_sessions() -> int:
     """Unmute virtual-mic endpoints and mute all non-ZhanulVoice sessions on them.
 
@@ -74,7 +122,7 @@ def isolate_kokoromicro_sessions() -> int:
             )
 
             comtypes.CoInitialize()
-            devs = cap_devs = mgr = enum = ctl = ctl2 = vol = epv = None
+            devs = cap_devs = d = raw = mgr = enum = ctl = ctl2 = vol = None
             try:
                 own_pid = os.getpid()
                 devs = AudioUtilities.GetAllDevices(
@@ -86,19 +134,7 @@ def isolate_kokoromicro_sessions() -> int:
                     is_vmic = _is_virtual_mic_render_name(name)
                     raw = getattr(d, "_dev", d)
                     if is_vmic:
-                        epv = None
-                        try:
-                            epv = raw.Activate(
-                                IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
-                            ).QueryInterface(IAudioEndpointVolume)
-                            if epv.GetMute():
-                                epv.SetMute(0, None)
-                            if epv.GetMasterVolumeLevelScalar() < 0.98:
-                                epv.SetMasterVolumeLevelScalar(1.0, None)
-                        except Exception:
-                            pass
-                        finally:
-                            epv = None
+                        _restore_endpoint_unity(raw, comtypes, IAudioEndpointVolume)
                     mgr = raw.Activate(
                         IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
                     ).QueryInterface(IAudioSessionManager2)
@@ -124,6 +160,7 @@ def isolate_kokoromicro_sessions() -> int:
                             vol = ctl.QueryInterface(ISimpleAudioVolume)
                             vol.SetMute(1, None)
                             muted += 1
+                    mgr = enum = ctl = ctl2 = vol = raw = None
 
                 cap_devs = AudioUtilities.GetAllDevices(
                     data_flow=EDataFlow.eCapture.value,
@@ -134,35 +171,13 @@ def isolate_kokoromicro_sessions() -> int:
                     if not _is_virtual_mic_capture_name(name):
                         continue
                     raw = getattr(d, "_dev", d)
-                    epv = None
-                    try:
-                        epv = raw.Activate(
-                            IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
-                        ).QueryInterface(IAudioEndpointVolume)
-                        if epv.GetMute():
-                            epv.SetMute(0, None)
-                        if epv.GetMasterVolumeLevelScalar() < 0.98:
-                            epv.SetMasterVolumeLevelScalar(1.0, None)
-                    except Exception:
-                        pass
-                    finally:
-                        epv = None
-                    try:
-                        mgr = raw.Activate(
-                            IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
-                        ).QueryInterface(IAudioSessionManager2)
-                        enum = mgr.GetSessionEnumerator()
-                        for i in range(enum.GetCount()):
-                            ctl = enum.GetSession(i)
-                            sav = ctl.QueryInterface(ISimpleAudioVolume)
-                            if sav.GetMute():
-                                sav.SetMute(0, None)
-                            if sav.GetMasterVolume() < 0.98:
-                                sav.SetMasterVolume(1.0, None)
-                    except Exception:
-                        pass
+                    _restore_endpoint_unity(raw, comtypes, IAudioEndpointVolume)
+                    _restore_capture_sessions_unity(
+                        raw, comtypes, IAudioSessionManager2, ISimpleAudioVolume
+                    )
+                    raw = None
             finally:
-                devs = cap_devs = mgr = enum = ctl = ctl2 = vol = sav = epv = None
+                devs = cap_devs = d = raw = mgr = enum = ctl = ctl2 = vol = None
                 comtypes.CoUninitialize()
         except Exception:
             pass
@@ -188,7 +203,7 @@ def _guard_virtual_mic_unity_volume() -> bool:
             )
 
             comtypes.CoInitialize()
-            devs = cap_devs = epv = mgr = enum = ctl = sav = None
+            col = d = raw = None
             try:
                 for flow, matcher in (
                     (EDataFlow.eRender.value, _is_virtual_mic_render_name),
@@ -198,49 +213,23 @@ def _guard_virtual_mic_unity_volume() -> bool:
                         data_flow=flow,
                         device_state=DEVICE_STATE.ACTIVE.value,
                     )
-                    if flow == EDataFlow.eRender.value:
-                        devs = col
-                    else:
-                        cap_devs = col
                     for d in col:
                         name = getattr(d, "FriendlyName", "") or ""
                         if not matcher(name):
                             continue
                         raw = getattr(d, "_dev", d)
-                        epv = None
-                        try:
-                            epv = raw.Activate(
-                                IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
-                            ).QueryInterface(IAudioEndpointVolume)
-                            if epv.GetMute():
-                                epv.SetMute(0, None)
-                                fixed = True
-                            if epv.GetMasterVolumeLevelScalar() < 0.98:
-                                epv.SetMasterVolumeLevelScalar(1.0, None)
-                                fixed = True
-                        except Exception:
-                            pass
-                        finally:
-                            epv = None
+                        if _restore_endpoint_unity(raw, comtypes, IAudioEndpointVolume):
+                            fixed = True
                         if flow == EDataFlow.eCapture.value:
-                            try:
-                                mgr = raw.Activate(
-                                    IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
-                                ).QueryInterface(IAudioSessionManager2)
-                                enum = mgr.GetSessionEnumerator()
-                                for i in range(enum.GetCount()):
-                                    ctl = enum.GetSession(i)
-                                    sav = ctl.QueryInterface(ISimpleAudioVolume)
-                                    if sav.GetMute():
-                                        sav.SetMute(0, None)
-                                        fixed = True
-                                    if sav.GetMasterVolume() < 0.98:
-                                        sav.SetMasterVolume(1.0, None)
-                                        fixed = True
-                            except Exception:
-                                pass
+                            if _restore_capture_sessions_unity(
+                                raw, comtypes, IAudioSessionManager2, ISimpleAudioVolume
+                            ):
+                                fixed = True
+                        raw = None
+                    d = None
+                    col = None
             finally:
-                devs = cap_devs = epv = mgr = enum = ctl = sav = None
+                col = d = raw = None
                 comtypes.CoUninitialize()
         except Exception:
             pass
@@ -269,7 +258,6 @@ def _hostapi_priority(api_name: str) -> int:
 
 
 _THREAD_PRIORITY_LOWEST = -2
-_THREAD_PRIORITY_ABOVE_NORMAL = 1
 _THREAD_PRIORITY_HIGHEST = 2
 
 _kernel32_prio = None
@@ -374,11 +362,6 @@ def _get_windows_default_speaker_info() -> Tuple[str, str]:
             return "", ""
 
 
-def _get_windows_default_speaker_id() -> str:
-    """Fast read of the current Windows default playback endpoint ID (for hot-plug detection)."""
-    return _get_windows_default_speaker_info()[0]
-
-
 def get_windows_default_capture_names() -> Tuple[str, str]:
     """Read current Windows default capture endpoint names (console, communications)."""
     with COM_PYCAW_LOCK:
@@ -466,6 +449,7 @@ def refresh_audio_devices() -> None:
         pass
     with _VMIC_PROBE_LOCK:
         _PA_REFRESH_GEN += 1
+        _VMIC_PROBE_CACHE.clear()
 
 
 def _find_same_name_wasapi_outputs(target_name: str) -> List[AudioDeviceInfo]:
@@ -751,11 +735,16 @@ def _resample_mono(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     if buf.size == 0 or src_sr == dst_sr:
         return buf
     if _soxr is not None:
-        return _soxr.resample(buf, int(src_sr), int(dst_sr), quality="HQ").astype(np.float32)
+        return np.asarray(
+            _soxr.resample(buf, int(src_sr), int(dst_sr), quality="HQ"),
+            dtype=np.float32,
+        )
     from scipy.signal import resample_poly
 
     g = math.gcd(int(src_sr), int(dst_sr))
-    return resample_poly(buf, int(dst_sr) // g, int(src_sr) // g).astype(np.float32)
+    return resample_poly(buf, int(dst_sr) // g, int(src_sr) // g).astype(
+        np.float32, copy=False
+    )
 
 
 class _ContinuousResampler:
@@ -768,33 +757,53 @@ class _ContinuousResampler:
         self.phase: float = 0.0
         self.prev: float = 0.0
         self.initialized: bool = False
+        self._ext_buf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._arange_buf: np.ndarray = np.empty(0, dtype=np.float64)
 
     def process(self, block: np.ndarray) -> np.ndarray:
         if self.src_sr == self.dst_sr or block.size == 0:
             return block
+        bsize = block.size
         if not self.initialized:
             self.prev = float(block[0])
             self.phase = 0.0
             self.initialized = True
-        ext = np.empty(block.size + 1, dtype=np.float32)
+        need_ext = bsize + 1
+        if self._ext_buf.size < need_ext:
+            self._ext_buf = np.empty(need_ext, dtype=np.float32)
+        ext = self._ext_buf[:need_ext]
         ext[0] = self.prev
         ext[1:] = block
-        # ext[0] sits at position 0.0 (= previous block's last sample),
-        # ext[1..N] sit at positions 1.0..N.0. We sample all positions in [0, N)
-        # so i0 is strictly in [0, N-1] and i1 = i0 + 1 is strictly in [1, N] (never clamped!).
-        n = float(block.size)
+        n = float(bsize)
         if self.phase >= n:
             self.phase -= n
             self.prev = float(block[-1])
             return np.zeros(0, dtype=np.float32)
         count = int(math.floor((n - self.phase - 1e-12) / self.step)) + 1
-        pos = self.phase + np.arange(count, dtype=np.float64) * self.step
-        i0 = np.floor(pos).astype(np.int32)
+        if self._arange_buf.size < count:
+            self._arange_buf = np.arange(max(count, 1024), dtype=np.float64)
+        pos = self.phase + self._arange_buf[:count] * self.step
+        i0 = pos.astype(np.int32)
         frac = (pos - i0).astype(np.float32)
-        out = ext[i0] * (1.0 - frac) + ext[i0 + 1] * frac
+        b0 = ext[i0]
+        out = b0 + frac * (ext[i0 + 1] - b0)
         self.phase = float(pos[-1] + self.step - n)
         self.prev = float(block[-1])
-        return out.astype(np.float32)
+        return out
+
+
+def _put_drop_oldest(q: "queue.Queue", item) -> None:
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
 
 
 def _to_channels(mono: np.ndarray, channels: int) -> np.ndarray:
@@ -805,16 +814,7 @@ def _to_channels(mono: np.ndarray, channels: int) -> np.ndarray:
 
 def _soft_limit(x: np.ndarray, threshold: float = 0.85, ceiling: float = 0.98) -> np.ndarray:
     """Smooth broadcast-style soft limiter so 200-300% volume boost sounds loud without harsh clipping."""
-    ax = np.abs(x)
-    over = ax > threshold
-    if not np.any(over):
-        return x
-    out = x.copy()
-    span = ceiling - threshold
-    out[over] = np.sign(x[over]) * (
-        threshold + span * np.tanh((ax[over] - threshold) / span)
-    )
-    return out
+    return soft_limit(x, threshold=threshold, ceiling=ceiling)
 
 
 class AudioRouter:
@@ -826,10 +826,13 @@ class AudioRouter:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._voice_queue: Deque[Tuple[np.ndarray, int, threading.Event]] = deque()
+        self._voice_queue: Deque[Tuple[np.ndarray, threading.Event]] = deque()
         self._active_voice: Optional[np.ndarray] = None
         self._active_voice_pos: int = 0
         self._active_voice_done: Optional[threading.Event] = None
+        self._voice_resampler = None
+        self._voice_resampler_sr: int = 0
+        self._voice_resampler_lock = threading.Lock()
 
         # Background / Beat track state
         self._bg_path: str = ""
@@ -858,9 +861,7 @@ class AudioRouter:
         # Live mic-output preview (listen to exact KokoroMicro mix in headphones) & FFT spectrum meter
         self._mic_preview: bool = False
         self._meter_enabled: bool = True
-        self._meter_bands: Tuple[float, ...] = (0.0,) * 20
-        self._meter_peak_db: float = -60.0
-        self._meter_active: bool = False
+        self._meter_snapshot: Tuple[Tuple[float, ...], float, bool] = ((0.0,) * 20, -60.0, False)
 
         # Output routing settings (updated live!)
         self._mic_device_name: str = ""
@@ -873,7 +874,6 @@ class AudioRouter:
         self._mixer_thread: Optional[threading.Thread] = None
         self._mixer_running: bool = False
         self._keepalive: bool = False
-        self._device_rev: int = 0
         self._mic_device_rev: int = 0
         self._mon_device_rev: int = 0
         self._default_spk_id: str = ""
@@ -893,13 +893,13 @@ class AudioRouter:
     def force_device_refresh(self, on_done: Optional[Callable[[], None]] = None) -> None:
         """Safely schedule PortAudio re-scan & stream reconnect inside _mixer_loop (never crashes live streams)."""
         with self._lock:
-            self._need_pa_refresh = True
-            self._mic_device_rev += 1
-            self._device_rev += 1
-            self._mon_device_rev += 1
-            if on_done is not None:
-                self._pa_refresh_cbs.append(on_done)
             running = self._mixer_running
+            if running:
+                self._need_pa_refresh = True
+                self._mic_device_rev += 1
+                self._mon_device_rev += 1
+                if on_done is not None:
+                    self._pa_refresh_cbs.append(on_done)
         if not running:
             refresh_audio_devices()
             if on_done is not None:
@@ -928,7 +928,6 @@ class AudioRouter:
         with self._lock:
             if mic_device_name != self._mic_device_name:
                 self._mic_device_rev += 1
-                self._device_rev += 1
             if monitor_device_name != self._monitor_device_name:
                 self._mon_device_rev += 1
             self._mic_device_name = mic_device_name
@@ -953,7 +952,7 @@ class AudioRouter:
             raise FileNotFoundError(f"Файл не найден: {path}")
         try:
             data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-            mono = np.mean(data, axis=1).astype(np.float32)
+            mono = np.mean(data, axis=1)
             if sr != MIXER_SR:
                 mono = _resample_mono(mono, int(sr), MIXER_SR)
         except Exception:
@@ -1000,6 +999,34 @@ class AudioRouter:
         while len(self._sfx_cache) > self._sfx_cache_max:
             self._sfx_cache.popitem(last=False)
 
+    def is_sfx_cached(self, file_path: str) -> bool:
+        if not file_path:
+            return False
+        path = Path(file_path)
+        if not path.exists():
+            return False
+        key = str(path)
+        mtime = path.stat().st_mtime
+        with self._lock:
+            cached = self._sfx_cache.get(key)
+            return cached is not None and cached[0] == mtime
+
+    def _get_or_load_sfx(self, file_path: str) -> Tuple[str, np.ndarray]:
+        path = Path(file_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Файл не найден: {path}")
+        key = str(path)
+        mtime = path.stat().st_mtime
+        with self._lock:
+            cached = self._sfx_cache.get(key)
+            if cached is not None and cached[0] == mtime:
+                self._sfx_cache.move_to_end(key)
+                return path.name, cached[1]
+        _, mono = self._decode_audio_48k(key)
+        with self._lock:
+            self._cache_sfx_put(key, mtime, mono)
+        return path.name, mono
+
     def evict_sfx(self, file_path: str) -> None:
         """Remove a deleted/replaced soundboard clip from RAM cache."""
         if not file_path:
@@ -1009,45 +1036,19 @@ class AudioRouter:
 
     def preload_sfx(self, file_path: str) -> Tuple[str, float]:
         """Decode and cache a soundboard clip in RAM for instant (<5ms) playback."""
-        path = Path(file_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Файл не найден: {path}")
-        key = str(path)
-        mtime = path.stat().st_mtime
-        with self._lock:
-            cached = self._sfx_cache.get(key)
-            if cached is not None and cached[0] == mtime:
-                self._sfx_cache.move_to_end(key)
-                return path.name, float(cached[1].size) / float(MIXER_SR)
-        name, mono = self._decode_audio_48k(key)
-        with self._lock:
-            self._cache_sfx_put(key, mtime, mono)
+        name, mono = self._get_or_load_sfx(file_path)
         return name, float(mono.size) / float(MIXER_SR)
 
     def play_sfx(self, file_path: str, overlap: bool = False) -> Tuple[str, float]:
         """Play a soundboard sound immediately into ZhanulMicro + monitor."""
-        path = Path(file_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Файл не найден: {path}")
-        key = str(path)
-        mtime = path.stat().st_mtime
-        mono: Optional[np.ndarray] = None
-        with self._lock:
-            cached = self._sfx_cache.get(key)
-            if cached is not None and cached[0] == mtime:
-                self._sfx_cache.move_to_end(key)
-                mono = cached[1]
-        if mono is None:
-            _, mono = self._decode_audio_48k(key)
-            with self._lock:
-                self._cache_sfx_put(key, mtime, mono)
+        name, mono = self._get_or_load_sfx(file_path)
         with self._lock:
             if not overlap:
                 self._active_sfx.clear()
             if mono.size > 0:
                 self._active_sfx.append((mono, 0))
         self._ensure_mixer_started()
-        return path.name, float(mono.size) / float(MIXER_SR)
+        return name, float(mono.size) / float(MIXER_SR)
 
     def stop_sfx(self) -> None:
         with self._lock:
@@ -1122,16 +1123,15 @@ class AudioRouter:
         """Enable or disable 50 Hz FFT spectrum computation (skip when UI/overlay are hidden)."""
         with self._lock:
             val = bool(enabled)
+            if val == self._meter_enabled:
+                return
             self._meter_enabled = val
             if not val:
-                self._meter_bands = (0.0,) * 20
-                self._meter_peak_db = -60.0
-                self._meter_active = False
+                self._meter_snapshot = ((0.0,) * 20, -60.0, False)
 
     def get_meter_snapshot(self) -> Tuple[Tuple[float, ...], float, bool]:
         """Return (20 normalized FFT bands 0..1, peak_dbfs, has_signal) for the live UI equalizer."""
-        with self._lock:
-            return self._meter_bands, self._meter_peak_db, self._meter_active
+        return self._meter_snapshot
 
     def clear_bg_audio(self) -> None:
         with self._lock:
@@ -1159,6 +1159,9 @@ class AudioRouter:
 
     def stop(self) -> None:
         """Stop ONLY the Kokoro TTS voice channel (keeps background beat running)."""
+        with self._voice_resampler_lock:
+            self._voice_resampler = None
+            self._voice_resampler_sr = 0
         with self._lock:
             if self._active_voice_done is not None:
                 self._active_voice_done.set()
@@ -1166,7 +1169,7 @@ class AudioRouter:
             self._active_voice_pos = 0
             self._active_voice_done = None
             while self._voice_queue:
-                _, _, ev = self._voice_queue.popleft()
+                _, ev = self._voice_queue.popleft()
                 ev.set()
 
     def stop_all(self) -> None:
@@ -1200,10 +1203,39 @@ class AudioRouter:
         if audio.size == 0:
             done_ev.set()
             return done_ev
-        buf = _resample_mono(audio, int(sample_rate), MIXER_SR)
-        if add_tail:
-            tail = np.zeros(int(MIXER_SR * 0.05), dtype=np.float32)
-            buf = np.concatenate([buf, tail])
+        src_sr = int(sample_rate)
+        arr = np.asarray(audio, dtype=np.float32)
+        if _soxr is not None and src_sr != MIXER_SR:
+            with self._voice_resampler_lock:
+                if self._voice_resampler is None or self._voice_resampler_sr != src_sr:
+                    self._voice_resampler = _soxr.ResampleStream(
+                        src_sr, MIXER_SR, 1, dtype="float32", quality="HQ"
+                    )
+                    self._voice_resampler_sr = src_sr
+                if add_tail:
+                    padded = np.concatenate(
+                        [arr, np.zeros(int(src_sr * 0.05), dtype=np.float32)]
+                    )
+                    buf = np.asarray(
+                        self._voice_resampler.resample_chunk(padded, last=True),
+                        dtype=np.float32,
+                    )
+                    self._voice_resampler = None
+                    self._voice_resampler_sr = 0
+                else:
+                    buf = np.asarray(
+                        self._voice_resampler.resample_chunk(arr, last=False),
+                        dtype=np.float32,
+                    )
+        else:
+            buf = _resample_mono(arr, src_sr, MIXER_SR)
+            if add_tail:
+                buf = np.concatenate(
+                    [buf, np.zeros(int(MIXER_SR * 0.05), dtype=np.float32)]
+                )
+        if buf.size == 0:
+            done_ev.set()
+            return done_ev
 
         with self._lock:
             mic_changed = mic_device_name != self._mic_device_name
@@ -1215,10 +1247,9 @@ class AudioRouter:
             self._monitor_volume = float(monitor_volume)
             if mic_changed:
                 self._mic_device_rev += 1
-                self._device_rev += 1
             if mon_changed:
                 self._mon_device_rev += 1
-            self._voice_queue.append((buf, 0, done_ev))
+            self._voice_queue.append((buf, done_ev))
 
         self._ensure_mixer_started()
         return done_ev
@@ -1291,9 +1322,10 @@ class AudioRouter:
                             self._mon_device_rev += 1
             tick += 1
             if mixer_active:
-                _guard_virtual_mic_unity_volume()
                 if tick % 15 == 0:
                     isolate_kokoromicro_sessions()
+                else:
+                    _guard_virtual_mic_unity_volume()
             self._spk_watch_stop.wait(2.0)
 
     def _ensure_mixer_started(self) -> None:
@@ -1363,7 +1395,9 @@ class AudioRouter:
 
         return mon_idx, mon_sr, mon_ch
 
-    def _default_speaker_missing_in_pa(self) -> bool:
+    def _default_speaker_missing_in_pa(
+        self, outputs: Optional[List[AudioDeviceInfo]] = None
+    ) -> bool:
         """True when following Windows default output and PortAudio does not yet list it."""
         with self._lock:
             if not (self._monitor_enabled or self._mic_preview):
@@ -1373,8 +1407,8 @@ class AudioRouter:
             def_spk_name = self._default_spk_name
         if not def_spk_name:
             return False
-        outputs = list_output_devices()
-        return find_device_by_name(def_spk_name, outputs) is None
+        devs = outputs if outputs is not None else list_output_devices()
+        return find_device_by_name(def_spk_name, devs) is None
 
     def _resolve_devices(self) -> Tuple[Optional[int], int, Optional[int], int, int]:
         outputs = list_output_devices()
@@ -1406,7 +1440,9 @@ class AudioRouter:
 
         return mic_idx, mic_ch, mon_idx, mon_sr, mon_ch
 
-    def _pull_voice_block(self) -> Tuple[np.ndarray, bool]:
+    def _pull_voice_block(self) -> Tuple[Optional[np.ndarray], bool]:
+        if self._active_voice is None and not self._voice_queue:
+            return None, False
         out = np.zeros(BLOCK_SIZE, dtype=np.float32)
         filled = 0
         had_voice = False
@@ -1414,9 +1450,9 @@ class AudioRouter:
             if self._active_voice is None:
                 if not self._voice_queue:
                     break
-                buf, pos, ev = self._voice_queue.popleft()
+                buf, ev = self._voice_queue.popleft()
                 self._active_voice = buf
-                self._active_voice_pos = pos
+                self._active_voice_pos = 0
                 self._active_voice_done = ev
             had_voice = True
             rem = self._active_voice.size - self._active_voice_pos
@@ -1435,9 +1471,9 @@ class AudioRouter:
                 self._active_voice_done = None
         return out, had_voice
 
-    def _pull_bg_block(self) -> Tuple[np.ndarray, bool]:
+    def _pull_bg_block(self) -> Tuple[Optional[np.ndarray], bool]:
         if not self._bg_playing or self._bg_track is None or self._bg_track.size == 0:
-            return np.zeros(BLOCK_SIZE, dtype=np.float32), False
+            return None, False
         out = np.zeros(BLOCK_SIZE, dtype=np.float32)
         filled = 0
         track = self._bg_track
@@ -1457,9 +1493,9 @@ class AudioRouter:
             filled += take
         return out, True
 
-    def _pull_sfx_block(self) -> Tuple[np.ndarray, bool]:
+    def _pull_sfx_block(self) -> Tuple[Optional[np.ndarray], bool]:
         if not self._active_sfx:
-            return np.zeros(BLOCK_SIZE, dtype=np.float32), False
+            return None, False
         out = np.zeros(BLOCK_SIZE, dtype=np.float32)
         still_active: List[Tuple[np.ndarray, int]] = []
         had_sfx = False
@@ -1476,9 +1512,9 @@ class AudioRouter:
         self._active_sfx = still_active
         return out, had_sfx
 
-    def _pull_loopback_block(self) -> Tuple[np.ndarray, bool]:
+    def _pull_loopback_block(self) -> Tuple[Optional[np.ndarray], bool]:
         if not self._lb_queue:
-            return np.zeros(BLOCK_SIZE, dtype=np.float32), False
+            return None, False
         out = np.zeros(BLOCK_SIZE, dtype=np.float32)
         filled = 0
         had_lb = False
@@ -1703,8 +1739,8 @@ class AudioRouter:
                         primary_ch = mon_ch
                         mon_idx = None
 
-                    primary_resampler = _ContinuousResampler(MIXER_SR, primary_sr)
                     mon_resampler = _ContinuousResampler(MIXER_SR, mon_sr)
+                    primary_out_scratch: Optional[np.ndarray] = None
 
                     if primary_idx is not None:
                         dev_info = sd.query_devices(primary_idx, "output")
@@ -1739,21 +1775,20 @@ class AudioRouter:
                                         self._active_voice_pos = 0
                                         self._active_voice_done = None
                                     while self._voice_queue:
-                                        _, _, ev = self._voice_queue.popleft()
+                                        _, ev = self._voice_queue.popleft()
                                         ev.set()
                             if no_dev_retries % 4 == 0:
                                 with self._lock:
                                     self._need_pa_refresh = True
-                            for _ in range(5):
-                                if self._shutdown:
-                                    break
-                                time.sleep(0.1)
+                            self._spk_watch_stop.wait(0.5)
                             should_reconnect = not self._shutdown
                             continue
                         break
 
                     idle_blocks = 0
                     mon_idle_blocks = 0
+                    fft_scale_sq = (2.0 / float(BLOCK_SIZE)) ** 2
+                    meter_was_active = False
                     while not self._shutdown:
                         _prune_closing_mon()
                         with self._lock:
@@ -1803,12 +1838,16 @@ class AudioRouter:
                             if has_virtual_mic:
                                 _stop_mon(wait=False)
                                 pre_mon_buf.clear()
+                                outputs_snap = list_output_devices()
                                 mon_idx, mon_sr, mon_ch = self._resolve_monitor_device(
-                                    exclude_name=primary_dev_name
+                                    exclude_name=primary_dev_name, outputs=outputs_snap
                                 )
                                 if primary_idx is not None and mon_idx == primary_idx:
                                     mon_idx = None
-                                pending_pa_refresh_idle = self._default_speaker_missing_in_pa()
+                                mon_resampler = _ContinuousResampler(MIXER_SR, mon_sr)
+                                pending_pa_refresh_idle = self._default_speaker_missing_in_pa(
+                                    outputs=outputs_snap
+                                )
                                 mon_backoff_sec = 1.5
                                 mon_retry_after = 0.0
                                 mon_consec_fails = 0
@@ -1847,11 +1886,13 @@ class AudioRouter:
                             if mon_queue is not None and mon_idle_blocks >= 1250:
                                 _stop_mon(wait=False)
                                 pre_mon_buf.clear()
+                            elif mon_queue is None and pre_mon_buf and mon_idle_blocks >= 25:
+                                pre_mon_buf.clear()
                         else:
                             mon_idle_blocks = 0
 
                         # Apply dedicated voice dB pre-amp (+dB / -dB) before mixing
-                        if has_v and abs(voice_db) >= 0.1:
+                        if has_v and v_blk is not None and abs(voice_db) >= 0.1:
                             v_blk = _soft_limit(
                                 v_blk * float(10.0 ** (voice_db / 20.0)),
                                 threshold=0.78,
@@ -1861,52 +1902,62 @@ class AudioRouter:
                         # Smooth ducking envelopes when voice speaks over background beat or window broadcast
                         target_duck = 0.42 if (has_v and has_b and bg_duck) else 1.0
                         self._duck_env += (target_duck - self._duck_env) * 0.25
-                        bg_scaled = b_blk * (bg_vol * self._duck_env)
-                        sfx_scaled = s_blk * sfx_vol
+                        bg_scaled = (
+                            b_blk * (bg_vol * self._duck_env)
+                            if (has_b and b_blk is not None)
+                            else None
+                        )
+                        sfx_scaled = (
+                            s_blk * sfx_vol if (has_s and s_blk is not None) else None
+                        )
 
                         target_lb_duck = 0.35 if (has_v and has_l and lb_duck) else 1.0
                         self._lb_duck_env += (target_lb_duck - self._lb_duck_env) * 0.25
-                        lb_scaled = l_blk * (lb_vol * self._lb_duck_env)
+                        lb_scaled = (
+                            l_blk * (lb_vol * self._lb_duck_env)
+                            if (has_l and l_blk is not None)
+                            else None
+                        )
 
                         if active_mic:
-                            mic_mix = _soft_limit(v_blk * mic_vol + bg_scaled + sfx_scaled + lb_scaled)
+                            mic_sum: Optional[np.ndarray] = None
+                            if has_v and v_blk is not None:
+                                mic_sum = v_blk * mic_vol
+                            for ch_arr in (bg_scaled, sfx_scaled, lb_scaled):
+                                if ch_arr is not None:
+                                    if mic_sum is None:
+                                        mic_sum = ch_arr
+                                    else:
+                                        mic_sum = mic_sum + ch_arr
+                            mic_mix = _soft_limit(
+                                mic_sum if mic_sum is not None else zero_block
+                            )
                             if meter_enabled:
                                 peak_val = float(np.max(np.abs(mic_mix)))
                                 if peak_val > 1e-4:
-                                    spec = np.abs(np.fft.rfft(mic_mix * hann)) * (2.0 / float(BLOCK_SIZE))
+                                    c = np.fft.rfft(mic_mix * hann)
+                                    pwr = c.real * c.real + c.imag * c.imag
                                     bands_out = []
                                     for bi, (i0, i1) in enumerate(band_slices):
-                                        # Band energy (RSS across bins) + gentle high-frequency tilt for lively music/voice response
-                                        b_energy = float(np.sqrt(np.sum(spec[i0:i1] ** 2)))
+                                        b_energy = math.sqrt(float(np.sum(pwr[i0:i1])) * fft_scale_sq)
                                         tilt = 1.0 + 0.08 * bi
                                         db_b = 20.0 * math.log10(b_energy * tilt + 1e-6)
-                                        norm_b = max(0.0, min(1.0, (db_b + 58.0) / 46.0))
-                                        bands_out.append(norm_b)
+                                        bands_out.append(max(0.0, min(1.0, (db_b + 58.0) / 46.0)))
                                     peak_db = max(-60.0, 20.0 * math.log10(peak_val + 1e-6))
-                                    with self._lock:
-                                        self._meter_bands = tuple(bands_out)
-                                        self._meter_peak_db = peak_db
-                                        self._meter_active = True
-                                elif self._meter_active:
-                                    with self._lock:
-                                        self._meter_bands = (0.0,) * 20
-                                        self._meter_peak_db = -60.0
-                                        self._meter_active = False
+                                    self._meter_snapshot = (tuple(bands_out), peak_db, True)
+                                    meter_was_active = True
+                                elif meter_was_active:
+                                    self._meter_snapshot = ((0.0,) * 20, -60.0, False)
+                                    meter_was_active = False
                         else:
                             # Ultra-quiet -100 dBFS dither keeps VB-Cable clock alive for Discord (fixes Error 3002)
                             # without ever triggering any noise gate or being audible!
                             dither_end = dither_pos + BLOCK_SIZE
-                            if dither_end <= dither_len:
-                                mic_mix = dither_buf[dither_pos:dither_end]
-                                dither_pos = 0 if dither_end == dither_len else dither_end
-                            else:
-                                mic_mix = np.roll(dither_buf, -dither_pos)[:BLOCK_SIZE]
-                                dither_pos = dither_end % dither_len
-                            if meter_enabled and self._meter_active:
-                                with self._lock:
-                                    self._meter_bands = (0.0,) * 20
-                                    self._meter_peak_db = -60.0
-                                    self._meter_active = False
+                            mic_mix = dither_buf[dither_pos:dither_end]
+                            dither_pos = 0 if dither_end >= dither_len else dither_end
+                            if meter_enabled and meter_was_active:
+                                self._meter_snapshot = ((0.0,) * 20, -60.0, False)
+                                meter_was_active = False
 
                         if mic_preview and active_mic:
                             # Audition mode: play the exact KokoroMicro output mix in headphones!
@@ -1914,9 +1965,19 @@ class AudioRouter:
                             mon_mix = _soft_limit(mic_mix * preview_gain)
                         elif mon_on and active_mon:
                             # Normal mode: voice + beat + sfx (window loopback excluded to avoid headphone echo)
+                            mon_sum: Optional[np.ndarray] = None
+                            if has_v and v_blk is not None:
+                                mon_sum = v_blk * mon_vol
+                            mon_aux_gain = min(mon_vol, 1.5)
+                            for ch_arr in (bg_scaled, sfx_scaled):
+                                if ch_arr is not None:
+                                    scaled_aux = ch_arr * mon_aux_gain
+                                    if mon_sum is None:
+                                        mon_sum = scaled_aux
+                                    else:
+                                        mon_sum = mon_sum + scaled_aux
                             mon_mix = _soft_limit(
-                                v_blk * mon_vol
-                                + (bg_scaled + sfx_scaled) * min(mon_vol, 1.5)
+                                mon_sum if mon_sum is not None else zero_block
                             )
                         else:
                             mon_mix = zero_block
@@ -1938,25 +1999,14 @@ class AudioRouter:
                                 and not mon_closing_threads
                                 and now_mono >= mon_retry_after
                             ):
-                                if not pre_mon_buf:
+                                if not pre_mon_buf or mon_resampler.dst_sr != mon_sr:
                                     mon_resampler = _ContinuousResampler(MIXER_SR, mon_sr)
                                 mon_queue, mon_thread, mon_stop_ev, mon_state = _start_mon(
                                     mon_idx, mon_sr, mon_ch
                                 )
                                 mon_started_at = now_mono
                                 while pre_mon_buf:
-                                    buffered_blk = pre_mon_buf.popleft()
-                                    try:
-                                        mon_queue.put_nowait(buffered_blk)
-                                    except queue.Full:
-                                        try:
-                                            mon_queue.get_nowait()
-                                        except queue.Empty:
-                                            pass
-                                        try:
-                                            mon_queue.put_nowait(buffered_blk)
-                                        except queue.Full:
-                                            pass
+                                    _put_drop_oldest(mon_queue, pre_mon_buf.popleft())
                             if mon_queue is not None:
                                 if (
                                     (now_mono - mon_started_at) >= 2.0
@@ -1966,18 +2016,7 @@ class AudioRouter:
                                     mon_consec_fails = 0
                                 m_res = mon_resampler.process(mon_mix)
                                 if m_res.size > 0:
-                                    m_out = _to_channels(m_res, mon_ch)
-                                    try:
-                                        mon_queue.put_nowait(m_out)
-                                    except queue.Full:
-                                        try:
-                                            mon_queue.get_nowait()
-                                        except queue.Empty:
-                                            pass
-                                        try:
-                                            mon_queue.put_nowait(m_out)
-                                        except queue.Full:
-                                            pass
+                                    _put_drop_oldest(mon_queue, _to_channels(m_res, mon_ch))
                         elif not (mon_on or mic_preview) and (mon_queue is not None or pre_mon_buf):
                             _stop_mon(wait=False)
                             pre_mon_buf.clear()
@@ -1985,7 +2024,21 @@ class AudioRouter:
                         p_mix = mic_mix if has_virtual_mic else mon_mix
                         p_res = primary_resampler.process(p_mix)
                         if p_res.size > 0:
-                            mic_stream.write(_to_channels(p_res, primary_ch))
+                            if primary_ch <= 1:
+                                mic_stream.write(p_res.reshape(-1, 1))
+                            else:
+                                n_p = p_res.size
+                                if (
+                                    primary_out_scratch is None
+                                    or primary_out_scratch.shape[0] < n_p
+                                    or primary_out_scratch.shape[1] != primary_ch
+                                ):
+                                    primary_out_scratch = np.empty(
+                                        (max(n_p, BLOCK_SIZE), primary_ch), dtype=np.float32
+                                    )
+                                out_view = primary_out_scratch[:n_p]
+                                out_view[:] = p_res[:, None]
+                                mic_stream.write(out_view)
                             mic_consec_errors = 0
                 except Exception as exc:
                     print(f"[AudioRouter] Mixer error: {exc}")
@@ -1997,7 +2050,7 @@ class AudioRouter:
                             self._need_pa_refresh = True
                             last_mic_pa_refresh = now_err
                     if should_reconnect:
-                        time.sleep(min(2.0, 0.4 * mic_consec_errors))
+                        self._spk_watch_stop.wait(min(2.0, 0.4 * mic_consec_errors))
                 finally:
                     _stop_mon(wait=True)
                     if mic_stream is not None:
@@ -2034,5 +2087,5 @@ class AudioRouter:
                     self._mixer_thread.start()
                 else:
                     while self._voice_queue:
-                        _, _, ev = self._voice_queue.popleft()
+                        _, ev = self._voice_queue.popleft()
                         ev.set()

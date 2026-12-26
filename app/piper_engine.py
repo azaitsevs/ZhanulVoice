@@ -4,7 +4,7 @@ import gc
 import json
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Tuple
 
 import numpy as np
 
@@ -36,6 +36,8 @@ class PiperOnnxEngine:
         self._lock = threading.RLock()
         self._sessions: Dict[str, ort.InferenceSession] = {}
         self._configs: Dict[str, dict] = {}
+        self._has_sid: Dict[str, bool] = {}
+        self._voice_paths: Dict[str, str] = {}
         self._espeak_backends: Dict[str, object] = {}
         self._preferred_device: str = "gpu"
         self.active_provider: str = "CPU"
@@ -48,19 +50,24 @@ class PiperOnnxEngine:
                 return
             self._preferred_device = dev
             self._sessions.clear()
+            self._has_sid.clear()
             self.active_provider = "CPU" if dev == "cpu" else "GPU CUDA"
+            gc.collect()
 
     def reset_cpu_sessions(self) -> None:
         """Clear cached CPU ONNX sessions so updated Smart CPU thread counts apply immediately."""
         with self._lock:
             if self._preferred_device == "cpu" or self.active_provider == "CPU":
                 self._sessions.clear()
+                self._has_sid.clear()
 
     def unload(self) -> None:
         """Free cached Piper ONNX sessions and model configs from RAM / VRAM."""
         with self._lock:
             self._sessions.clear()
             self._configs.clear()
+            self._has_sid.clear()
+            self._voice_paths.clear()
             gc.collect()
 
     @property
@@ -108,7 +115,15 @@ class PiperOnnxEngine:
             )
         return self._espeak_backends[lang]
 
-    def _load_voice(self, voice_key: str) -> Tuple[str, ort.InferenceSession, dict]:
+    def _load_voice(self, voice_key: str) -> Tuple[str, ort.InferenceSession, dict, bool]:
+        if voice_key in self._sessions and voice_key in self._configs:
+            return (
+                voice_key,
+                self._sessions[voice_key],
+                self._configs[voice_key],
+                self._has_sid.get(voice_key, False),
+            )
+
         voices = self.discover_voices()
         if voice_key not in voices:
             if not voices:
@@ -126,19 +141,44 @@ class PiperOnnxEngine:
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
             avail = ort.get_available_providers()
-            providers = (
-                ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                if (self._preferred_device == "gpu" and "CUDAExecutionProvider" in avail)
-                else ["CPUExecutionProvider"]
-            )
-            sess = ort.InferenceSession(meta["onnx_path"], sess_options=opts, providers=providers)
+            sess = None
+            if self._preferred_device == "gpu" and "CUDAExecutionProvider" in avail:
+                try:
+                    cuda_opts = {
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                    }
+                    sess = ort.InferenceSession(
+                        meta["onnx_path"],
+                        sess_options=opts,
+                        providers=[
+                            ("CUDAExecutionProvider", cuda_opts),
+                            "CPUExecutionProvider",
+                        ],
+                    )
+                except Exception as exc:
+                    print(f"[PiperOnnxEngine] CUDA init fallback to CPU: {exc}")
+                    sess = None
+            if sess is None:
+                sess = ort.InferenceSession(
+                    meta["onnx_path"],
+                    sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
             self.active_provider = (
                 "GPU CUDA" if "CUDAExecutionProvider" in sess.get_providers() else "CPU"
             )
             self._sessions[voice_key] = sess
             self._configs[voice_key] = cfg
+            self._voice_paths[voice_key] = meta["onnx_path"]
+            self._has_sid[voice_key] = "sid" in {i.name for i in sess.get_inputs()}
 
-        return voice_key, self._sessions[voice_key], self._configs[voice_key]
+        return (
+            voice_key,
+            self._sessions[voice_key],
+            self._configs[voice_key],
+            self._has_sid.get(voice_key, False),
+        )
 
     def _text_to_ids(self, text: str, cfg: dict) -> List[int]:
         lang = cfg.get("espeak", {}).get("voice", "ru")
@@ -176,7 +216,7 @@ class PiperOnnxEngine:
 
         for chunk in chunks:
             with self._lock:
-                resolved_key, sess, cfg = self._load_voice(voice)
+                resolved_key, sess, cfg, has_sid = self._load_voice(voice)
                 sr = int(cfg.get("audio", {}).get("sample_rate", 22050))
                 inf = cfg.get("inference", {})
                 noise_scale = float(inf.get("noise_scale", 0.667)) * temp_scale
@@ -195,9 +235,7 @@ class PiperOnnxEngine:
                         dtype=np.float32,
                     ),
                 }
-                # Multi-speaker Piper models also take optional sid
-                input_names = {i.name for i in sess.get_inputs()}
-                if "sid" in input_names:
+                if has_sid:
                     inputs["sid"] = np.array([0], dtype=np.int64)
 
                 try:
@@ -209,8 +247,9 @@ class PiperOnnxEngine:
                         ort = _get_ort()
                         fb_opts = ort.SessionOptions()
                         get_cpu_scheduler().configure_ort_session_options(fb_opts)
+                        onnx_path = self._voice_paths.get(resolved_key) or self.discover_voices()[resolved_key]["onnx_path"]
                         self._sessions[cpu_key] = ort.InferenceSession(
-                            self.discover_voices()[resolved_key]["onnx_path"],
+                            onnx_path,
                             sess_options=fb_opts,
                             providers=["CPUExecutionProvider"],
                         )
