@@ -970,7 +970,7 @@ class SteamChatWatcher:
                 self._emit_overlay_key("digit", str(vk - 0x30))
                 return True
             if 0x60 <= vk <= 0x69:
-                self._emit_overlay_key("digit", str(vk - 0x60))
+                self._emit_overlay_key("numpad_digit", str(vk - 0x60))
                 return True
 
         # Ctrl editing shortcuts inside overlay

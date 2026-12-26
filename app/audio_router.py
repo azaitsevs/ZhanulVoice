@@ -60,25 +60,25 @@ def isolate_kokoromicro_sessions() -> int:
                 )
                 for d in devs:
                     name = (getattr(d, "FriendlyName", "") or "").lower()
-                    if not any(
+                    is_vmic = any(
                         k in name
                         for k in ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable input")
-                    ):
-                        continue
+                    )
                     raw = getattr(d, "_dev", d)
-                    epv = None
-                    try:
-                        epv = raw.Activate(
-                            IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
-                        ).QueryInterface(IAudioEndpointVolume)
-                        if epv.GetMute():
-                            epv.SetMute(0, None)
-                        if epv.GetMasterVolumeLevelScalar() < 0.05:
-                            epv.SetMasterVolumeLevelScalar(1.0, None)
-                    except Exception:
-                        pass
-                    finally:
+                    if is_vmic:
                         epv = None
+                        try:
+                            epv = raw.Activate(
+                                IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
+                            ).QueryInterface(IAudioEndpointVolume)
+                            if epv.GetMute():
+                                epv.SetMute(0, None)
+                            if epv.GetMasterVolumeLevelScalar() < 0.98:
+                                epv.SetMasterVolumeLevelScalar(1.0, None)
+                        except Exception:
+                            pass
+                        finally:
+                            epv = None
                     mgr = raw.Activate(
                         IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
                     ).QueryInterface(IAudioSessionManager2)
@@ -87,17 +87,23 @@ def isolate_kokoromicro_sessions() -> int:
                         ctl = enum.GetSession(i)
                         ctl2 = ctl.QueryInterface(IAudioSessionControl2)
                         pid = int(ctl2.GetProcessId())
-                        vol = ctl.QueryInterface(ISimpleAudioVolume)
-                        if pid != own_pid:
-                            vol.SetMute(1, None)
-                            muted += 1
-                        else:
-                            vol.SetMute(0, None)
+                        if pid == own_pid:
                             try:
-                                if vol.GetMasterVolume() < 0.05:
-                                    vol.SetMasterVolume(1.0, None)
+                                ctl2.SetDuckingPreferences(1)
                             except Exception:
                                 pass
+                            if is_vmic:
+                                vol = ctl.QueryInterface(ISimpleAudioVolume)
+                                vol.SetMute(0, None)
+                                try:
+                                    if vol.GetMasterVolume() < 0.98:
+                                        vol.SetMasterVolume(1.0, None)
+                                except Exception:
+                                    pass
+                        elif is_vmic:
+                            vol = ctl.QueryInterface(ISimpleAudioVolume)
+                            vol.SetMute(1, None)
+                            muted += 1
 
                 cap_devs = AudioUtilities.GetAllDevices(
                     data_flow=EDataFlow.eCapture.value,
@@ -118,18 +124,116 @@ def isolate_kokoromicro_sessions() -> int:
                         ).QueryInterface(IAudioEndpointVolume)
                         if epv.GetMute():
                             epv.SetMute(0, None)
-                        if epv.GetMasterVolumeLevelScalar() < 0.05:
+                        if epv.GetMasterVolumeLevelScalar() < 0.98:
                             epv.SetMasterVolumeLevelScalar(1.0, None)
                     except Exception:
                         pass
                     finally:
                         epv = None
+                    try:
+                        mgr = raw.Activate(
+                            IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
+                        ).QueryInterface(IAudioSessionManager2)
+                        enum = mgr.GetSessionEnumerator()
+                        for i in range(enum.GetCount()):
+                            ctl = enum.GetSession(i)
+                            sav = ctl.QueryInterface(ISimpleAudioVolume)
+                            if sav.GetMute():
+                                sav.SetMute(0, None)
+                            if sav.GetMasterVolume() < 0.98:
+                                sav.SetMasterVolume(1.0, None)
+                    except Exception:
+                        pass
             finally:
-                devs = cap_devs = mgr = enum = ctl = ctl2 = vol = epv = None
+                devs = cap_devs = mgr = enum = ctl = ctl2 = vol = sav = epv = None
                 comtypes.CoUninitialize()
         except Exception:
             pass
     return muted
+
+
+def _guard_virtual_mic_unity_volume() -> bool:
+    """Fast check keeping virtual-mic Render & Capture endpoints/sessions at 100% (0.0 dB).
+
+    Defends against Steam/Squad/Discord WebRTC AGC dragging KokoroMicro Capture down (e.g. -38 dB).
+    Strictly runs on low-priority AudioRouterSpkWatch, never inside _mixer_loop().
+    """
+    fixed = False
+    with COM_PYCAW_LOCK:
+        try:
+            import comtypes
+            from pycaw.constants import DEVICE_STATE, EDataFlow
+            from pycaw.pycaw import (
+                AudioUtilities,
+                IAudioEndpointVolume,
+                IAudioSessionManager2,
+                ISimpleAudioVolume,
+            )
+
+            comtypes.CoInitialize()
+            devs = cap_devs = epv = mgr = enum = ctl = sav = None
+            try:
+                for flow, pats in (
+                    (
+                        EDataFlow.eRender.value,
+                        ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable input"),
+                    ),
+                    (
+                        EDataFlow.eCapture.value,
+                        ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable output"),
+                    ),
+                ):
+                    col = AudioUtilities.GetAllDevices(
+                        data_flow=flow,
+                        device_state=DEVICE_STATE.ACTIVE.value,
+                    )
+                    if flow == EDataFlow.eRender.value:
+                        devs = col
+                    else:
+                        cap_devs = col
+                    for d in col:
+                        name = (getattr(d, "FriendlyName", "") or "").lower()
+                        if not any(k in name for k in pats):
+                            continue
+                        raw = getattr(d, "_dev", d)
+                        epv = None
+                        try:
+                            epv = raw.Activate(
+                                IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
+                            ).QueryInterface(IAudioEndpointVolume)
+                            if epv.GetMute():
+                                epv.SetMute(0, None)
+                                fixed = True
+                            if epv.GetMasterVolumeLevelScalar() < 0.98:
+                                epv.SetMasterVolumeLevelScalar(1.0, None)
+                                fixed = True
+                        except Exception:
+                            pass
+                        finally:
+                            epv = None
+                        if flow == EDataFlow.eCapture.value:
+                            try:
+                                mgr = raw.Activate(
+                                    IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
+                                ).QueryInterface(IAudioSessionManager2)
+                                enum = mgr.GetSessionEnumerator()
+                                for i in range(enum.GetCount()):
+                                    ctl = enum.GetSession(i)
+                                    sav = ctl.QueryInterface(ISimpleAudioVolume)
+                                    if sav.GetMute():
+                                        sav.SetMute(0, None)
+                                        fixed = True
+                                    if sav.GetMasterVolume() < 0.98:
+                                        sav.SetMasterVolume(1.0, None)
+                                        fixed = True
+                            except Exception:
+                                pass
+            finally:
+                devs = cap_devs = epv = mgr = enum = ctl = sav = None
+                comtypes.CoUninitialize()
+        except Exception:
+            pass
+    return fixed
 
 
 @dataclass
@@ -187,6 +291,57 @@ def _set_current_thread_priority(priority: int) -> bool:
         return False
 
 
+_avrt_dll = None
+if os.name == "nt":
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        _av = ctypes.WinDLL("avrt", use_last_error=True)
+        _av.AvSetMmThreadCharacteristicsW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.DWORD)]
+        _av.AvSetMmThreadCharacteristicsW.restype = wt.HANDLE
+        _av.AvSetMmThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
+        _av.AvSetMmThreadPriority.restype = wt.BOOL
+        _av.AvRevertMmThreadCharacteristics.argtypes = [wt.HANDLE]
+        _av.AvRevertMmThreadCharacteristics.restype = wt.BOOL
+        _avrt_dll = _av
+    except Exception:
+        _avrt_dll = None
+
+
+def _enter_mmcss_pro_audio() -> Optional[int]:
+    """Register current thread with Windows MMCSS 'Pro Audio' at AVRT_PRIORITY_CRITICAL (prio 18)."""
+    if os.name != "nt" or _avrt_dll is None:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        task_idx = wt.DWORD(0)
+        handle = _avrt_dll.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(task_idx))
+        if not handle:
+            return None
+        try:
+            _avrt_dll.AvSetMmThreadPriority(handle, 2)  # AVRT_PRIORITY_CRITICAL
+        except Exception:
+            pass
+        return int(handle)
+    except Exception:
+        return None
+
+
+def _leave_mmcss_pro_audio(handle: Optional[int]) -> None:
+    """Revert Windows MMCSS registration cleanly on thread exit."""
+    if not handle or os.name != "nt" or _avrt_dll is None:
+        return
+    try:
+        import ctypes.wintypes as wt
+
+        _avrt_dll.AvRevertMmThreadCharacteristics(wt.HANDLE(handle))
+    except Exception:
+        pass
+
+
 def _get_windows_default_speaker_info() -> Tuple[str, str]:
     """Read current Windows default playback endpoint (id, friendly_name) under COM_PYCAW_LOCK."""
     with COM_PYCAW_LOCK:
@@ -211,6 +366,39 @@ def _get_windows_default_speaker_info() -> Tuple[str, str]:
 def _get_windows_default_speaker_id() -> str:
     """Fast read of the current Windows default playback endpoint ID (for hot-plug detection)."""
     return _get_windows_default_speaker_info()[0]
+
+
+def get_windows_default_capture_names() -> Tuple[str, str]:
+    """Read current Windows default capture endpoint names (console, communications)."""
+    with COM_PYCAW_LOCK:
+        try:
+            import comtypes
+            from pycaw.pycaw import AudioUtilities
+
+            comtypes.CoInitialize()
+            enum = d_con = d_com = w_con = w_com = None
+            try:
+                enum = AudioUtilities.GetDeviceEnumerator()
+                console_name = ""
+                comm_name = ""
+                try:
+                    d_con = enum.GetDefaultAudioEndpoint(1, 0)
+                    w_con = AudioUtilities.CreateDevice(d_con)
+                    console_name = str(getattr(w_con, "FriendlyName", "") or "")
+                except Exception:
+                    pass
+                try:
+                    d_com = enum.GetDefaultAudioEndpoint(1, 2)
+                    w_com = AudioUtilities.CreateDevice(d_com)
+                    comm_name = str(getattr(w_com, "FriendlyName", "") or "")
+                except Exception:
+                    pass
+                return console_name, comm_name
+            finally:
+                enum = d_con = d_com = w_con = w_com = None
+                comtypes.CoUninitialize()
+        except Exception:
+            return "", ""
 
 
 def _open_output_stream(
@@ -394,10 +582,29 @@ def _probe_virtual_mic_candidates(
         except Exception:
             continue
 
-    winner = best_cand if (best_cand is not None and best_energy > 1e-4) else candidates[0]
-    with _VMIC_PROBE_LOCK:
-        _VMIC_PROBE_CACHE[cache_key] = winner.index
-    return winner
+    if best_cand is not None and best_energy > 1e-4:
+        with _VMIC_PROBE_LOCK:
+            _VMIC_PROBE_CACHE[cache_key] = best_cand.index
+        return best_cand
+
+    # Probe was inconclusive (e.g. heavy load or transient capture failure): pick the first
+    # candidate that actually opens without PortAudioError, and do NOT cache the fallback.
+    for cand in candidates:
+        try:
+            cand_sr = int(cand.default_samplerate) or sr
+            cand_ch = min(2, max(1, cand.max_output_channels))
+            with sd.OutputStream(
+                device=cand.index,
+                samplerate=cand_sr,
+                channels=cand_ch,
+                dtype="float32",
+                latency=0.04,
+                blocksize=0,
+            ):
+                return cand
+        except Exception:
+            continue
+    return candidates[0]
 
 
 def list_output_devices() -> List[AudioDeviceInfo]:
@@ -1045,11 +1252,13 @@ class AudioRouter:
         except Exception:
             pass
         _set_current_thread_priority(_THREAD_PRIORITY_LOWEST)
+        tick = 0
         while not self._spk_watch_stop.is_set() and not self._shutdown:
             with self._lock:
                 should_poll = (
                     self._monitor_enabled or self._mic_preview
                 ) and not self._monitor_device_name
+                mixer_active = self._mixer_running
             if should_poll:
                 spk_id, spk_name = _get_windows_default_speaker_info()
                 if spk_id:
@@ -1061,7 +1270,12 @@ class AudioRouter:
                             self._default_spk_id = spk_id
                             self._default_spk_name = spk_name
                             self._mon_device_rev += 1
-            self._spk_watch_stop.wait(3.0)
+            tick += 1
+            if mixer_active:
+                _guard_virtual_mic_unity_volume()
+                if tick % 15 == 0:
+                    isolate_kokoromicro_sessions()
+            self._spk_watch_stop.wait(2.0)
 
     def _ensure_mixer_started(self) -> None:
         with self._lock:
@@ -1274,7 +1488,9 @@ class AudioRouter:
             get_cpu_scheduler().register_protected_current_thread()
         except Exception:
             pass
-        _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
+        mmcss_handle = _enter_mmcss_pro_audio()
+        if mmcss_handle is None:
+            _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
         # Outer reconnect loop supports 24/7 keep-alive on KokoroMicro Input and seamless device changes
         rng = np.random.default_rng()
         dither_len = MIXER_SR  # 48000 samples (1s circular -100 dBFS dither buffer)
@@ -1295,6 +1511,8 @@ class AudioRouter:
                 i1 = min(i0 + 1, freqs.size)
             band_slices.append((min(i0, freqs.size - 1), min(i1, freqs.size)))
         no_dev_retries: int = 0
+        mic_consec_errors: int = 0
+        last_mic_pa_refresh: float = 0.0
         mon_closing_threads: List[threading.Thread] = []
         pending_pa_refresh_idle: bool = False
         mon_consec_fails: int = 0
@@ -1325,7 +1543,9 @@ class AudioRouter:
                             get_cpu_scheduler().register_protected_current_thread()
                         except Exception:
                             pass
-                        _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
+                        mon_mmcss = _enter_mmcss_pro_audio()
+                        if mon_mmcss is None:
+                            _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
                         stream = None
                         need_fade_in = False
                         fade_len = max(64, int(round(m_sr * 0.010)))
@@ -1391,6 +1611,7 @@ class AudioRouter:
                                     stream.close()
                                 except Exception:
                                     pass
+                            _leave_mmcss_pro_audio(mon_mmcss)
 
                     t = threading.Thread(
                         target=_mon_writer,
@@ -1746,12 +1967,18 @@ class AudioRouter:
                         p_res = primary_resampler.process(p_mix)
                         if p_res.size > 0:
                             mic_stream.write(_to_channels(p_res, primary_ch))
+                            mic_consec_errors = 0
                 except Exception as exc:
                     print(f"[AudioRouter] Mixer error: {exc}")
+                    mic_consec_errors += 1
+                    now_err = time.monotonic()
                     with self._lock:
                         should_reconnect = self._keepalive and not self._shutdown
+                        if should_reconnect and (now_err - last_mic_pa_refresh) >= 3.0:
+                            self._need_pa_refresh = True
+                            last_mic_pa_refresh = now_err
                     if should_reconnect:
-                        time.sleep(0.5)
+                        time.sleep(min(2.0, 0.4 * mic_consec_errors))
                 finally:
                     _stop_mon(wait=True)
                     if mic_stream is not None:
@@ -1764,6 +1991,7 @@ class AudioRouter:
                 if not should_reconnect:
                     break
         finally:
+            _leave_mmcss_pro_audio(mmcss_handle)
             for t in list(mon_closing_threads):
                 if t.is_alive():
                     t.join(timeout=0.5)

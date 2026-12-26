@@ -22,7 +22,7 @@ os.environ.setdefault("POCKET_TTS_NO_BEARTYPE", "1")
 _ORIG_IMPORT = builtins.__import__
 
 import numpy as np
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -76,6 +76,7 @@ from app.app_loopback import get_root_pid_for_hwnd, list_capturable_windows
 from app.audio_router import (
     AudioRouter,
     detect_virtual_mic_status,
+    get_windows_default_capture_names,
     isolate_kokoromicro_sessions,
     list_output_devices,
     refresh_audio_devices,
@@ -144,6 +145,7 @@ from app.ui_widgets import (
     apply_smooth_app_font,
     apply_win11_window_chrome,
     enable_crisp_windows_fontengine,
+    install_scroll_wheel_guard,
     style_dialog_chrome,
 )
 from app.voice_fx import StreamingVoiceFx, apply_voice_fx
@@ -393,7 +395,9 @@ class KokoroChatOverlay(QDialog):
         self._drag_pos = None
         self._positioned = False
         self._capture_active = False
-        self._tilde_stop_digit = "0"
+        self._tilde_stop_digit = ""
+        self._populated_sfx_slots: set[str] = set()
+        self._text_input_mode: bool = False
         self._sfx_buttons: dict[str, QPushButton] = {}
         self._sfx_flash_timer = QTimer(self)
         self._sfx_flash_timer.setSingleShot(True)
@@ -586,6 +590,7 @@ class KokoroChatOverlay(QDialog):
         self.input_edit.setPlaceholderText("Текст → Enter, или клавиши 1–9 для звука (0 — стоп)…")
         self.input_edit.setFixedHeight(40)
         self.input_edit.returnPressed.connect(self._submit)
+        self.input_edit.installEventFilter(self)
         in_row.addWidget(self.input_edit, 1)
 
         self.btn_arm_bg = QPushButton("")
@@ -631,6 +636,7 @@ class KokoroChatOverlay(QDialog):
         self.status_lbl.setStyleSheet(status_text_style("ok"))
         opt_row.addWidget(self.status_lbl)
         layout.addLayout(opt_row)
+        self._wheel_guard = install_scroll_wheel_guard(self)
 
     def apply_theme(
         self,
@@ -810,8 +816,8 @@ class KokoroChatOverlay(QDialog):
     def sync_stop_hotkey(self, mod_key: str, digit: str) -> None:
         mod = (mod_key or "").strip()
         dig = (digit or "0").strip()
-        self._tilde_stop_digit = dig if mod == "`" and dig in "0123456789" else "0"
-        hk = f"{mod}+{dig}" if (mod and dig in "0123456789") else "0"
+        self._tilde_stop_digit = dig if mod == "`" and dig in "0123456789" else ""
+        hk = f"{mod}+{dig}" if (mod and dig in "0123456789") else "—"
         self.title_lbl.setText(tr("ov_subtitle", hotkey=hk))
 
     def sync_soundboard(self, slots: dict[str, dict[str, str]]) -> None:
@@ -826,7 +832,7 @@ class KokoroChatOverlay(QDialog):
                 continue
             info = slots.get(key)
             path = (info or {}).get("path", "")
-            if path:
+            if path and Path(path).exists():
                 populated_keys.append(key)
                 name = (info or {}).get("name") or Path(path).stem
                 short = name if len(name) <= 22 else name[:21] + "…"
@@ -839,6 +845,7 @@ class KokoroChatOverlay(QDialog):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
+        self._populated_sfx_slots = set(populated_keys)
         for pos, key in enumerate(populated_keys):
             btn = self._sfx_buttons[key]
             self.sfx_bar_grid.addWidget(btn, pos // 3, pos % 3)
@@ -941,6 +948,21 @@ class KokoroChatOverlay(QDialog):
         else:
             self._topmost_timer.stop()
 
+    def _set_text_input_mode(self, active: bool) -> None:
+        active = bool(active)
+        if self._text_input_mode == active:
+            return
+        self._text_input_mode = active
+        self.input_edit.setProperty("textMode", active)
+        self.input_edit.style().unpolish(self.input_edit)
+        self.input_edit.style().polish(self.input_edit)
+        self.input_edit.update()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input_edit and event.type() == QEvent.Type.MouseButtonPress:
+            self._set_text_input_mode(True)
+        return super().eventFilter(obj, event)
+
     def popup_centered(self, prev_hwnd: int = 0) -> None:
         self._autohide_timer.stop()
         if prev_hwnd:
@@ -955,6 +977,7 @@ class KokoroChatOverlay(QDialog):
                 self.move(x, y)
             self._positioned = True
         self.input_edit.clear()
+        self._set_text_input_mode(False)
         self._capture_active = True
         self.capture_changed.emit(True)
         self.opened_over_hwnd.emit(int(prev_hwnd or 0))
@@ -970,12 +993,14 @@ class KokoroChatOverlay(QDialog):
     def dismiss(self) -> None:
         self._autohide_timer.stop()
         self._topmost_timer.stop()
+        self._set_text_input_mode(False)
         self._capture_active = False
         self.capture_changed.emit(False)
         self.hide()
 
     def hideEvent(self, event) -> None:
         self._topmost_timer.stop()
+        self._set_text_input_mode(False)
         if self._capture_active:
             self._capture_active = False
             self.capture_changed.emit(False)
@@ -995,21 +1020,29 @@ class KokoroChatOverlay(QDialog):
             if not self.input_edit.text():
                 self.dismiss()
             elif payload and payload.isprintable():
+                self._set_text_input_mode(True)
                 self.input_edit.insert(payload)
             return
+        if action == "numpad_digit":
+            self._set_text_input_mode(True)
+            self.input_edit.insert(payload)
+            return
         if action == "digit":
-            if not self.input_edit.text():
-                if payload == "0" or payload == self._tilde_stop_digit:
+            if not self.input_edit.text() and not self._text_input_mode:
+                if self._tilde_stop_digit and payload == self._tilde_stop_digit:
                     self.sound_stop_requested.emit()
                     self.set_status(False, tr("ov_mic_muted"))
                     if self.chk_autohide.isChecked():
                         self.dismiss()
-                else:
+                    return
+                if payload in self._populated_sfx_slots:
                     self.sound_slot_requested.emit(payload)
-            else:
-                self.input_edit.insert(payload)
+                    return
+            self._set_text_input_mode(True)
+            self.input_edit.insert(payload)
             return
         if action == "char":
+            self._set_text_input_mode(True)
             self.input_edit.insert(payload)
             return
         if action == "backspace":
@@ -1049,6 +1082,7 @@ class KokoroChatOverlay(QDialog):
             cb = QApplication.clipboard()
             pasted = (cb.text() if cb else "").replace("\r\n", " ").replace("\n", " ")
             if pasted:
+                self._set_text_input_mode(True)
                 self.input_edit.insert(pasted)
             return
         if action == "copy":
@@ -1167,6 +1201,9 @@ class KokoroMainWindow(QMainWindow):
         self._cuda_installing = False
         self._cuda_checked = False
         self._rt_action_mode = "none"
+        self._cached_vmic_status = (False, None, None)
+        self._cached_win_capture = ("", "")
+        self._mic_fix_mode = ""
 
         self._qss_debounce_timer = QTimer(self)
         self._qss_debounce_timer.setSingleShot(True)
@@ -1379,6 +1416,13 @@ class KokoroMainWindow(QMainWindow):
         self.mic_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         mic_top.addWidget(self.mic_status_label, 1)
 
+        self.btn_fix_mic_route = QPushButton("")
+        self.btn_fix_mic_route.setObjectName("warnBtn")
+        self.btn_fix_mic_route.setMinimumHeight(28)
+        self.btn_fix_mic_route.setVisible(False)
+        self.btn_fix_mic_route.clicked.connect(self._on_fix_mic_route_clicked)
+        mic_top.addWidget(self.btn_fix_mic_route)
+
         self.btn_mic_help = QPushButton("Как подключить ▼")
         self.btn_mic_help.setObjectName("ghostBtn")
         self.btn_mic_help.setCheckable(True)
@@ -1579,6 +1623,7 @@ class KokoroMainWindow(QMainWindow):
 
         main_layout.addWidget(footer_frame)
         self._configure_tab_order()
+        self._wheel_guard = install_scroll_wheel_guard(self)
         self.text_input.setFocus()
 
     def _configure_tab_order(self) -> None:
@@ -2095,6 +2140,7 @@ class KokoroMainWindow(QMainWindow):
         self.cpu_smart_combo.setMinimumWidth(185)
         self.cpu_smart_combo.setToolTip(tr("cpu_smart_tip"))
         self.cpu_smart_combo.addItem(tr("cpu_mode_auto"), "auto")
+        self.cpu_smart_combo.addItem(tr("cpu_mode_reserve"), "reserve")
         self.cpu_smart_combo.addItem(tr("cpu_mode_eco"), "eco")
         self.cpu_smart_combo.addItem(tr("cpu_mode_off"), "off")
         c_idx = self.cpu_smart_combo.findData(self.config.cpu_smart_mode)
@@ -3065,8 +3111,9 @@ class KokoroMainWindow(QMainWindow):
             if hasattr(self, "cpu_smart_combo"):
                 self.cpu_smart_combo.blockSignals(True)
                 self.cpu_smart_combo.setItemText(0, tr("cpu_mode_auto"))
-                self.cpu_smart_combo.setItemText(1, tr("cpu_mode_eco"))
-                self.cpu_smart_combo.setItemText(2, tr("cpu_mode_off"))
+                self.cpu_smart_combo.setItemText(1, tr("cpu_mode_reserve"))
+                self.cpu_smart_combo.setItemText(2, tr("cpu_mode_eco"))
+                self.cpu_smart_combo.setItemText(3, tr("cpu_mode_off"))
                 self.cpu_smart_combo.setToolTip(tr("cpu_smart_tip"))
                 self.cpu_smart_status_label.setToolTip(tr("cpu_smart_tip"))
                 self.cpu_smart_combo.blockSignals(False)
@@ -3089,6 +3136,7 @@ class KokoroMainWindow(QMainWindow):
 
             # Overlay language & hotkey label sync
             self._sync_overlay_hotkey_ui()
+            self._update_mic_banner_status()
             self.quick_overlay.apply_language(
                 self.config.stop_hotkey_mod, self.config.stop_hotkey_digit
             )
@@ -3750,6 +3798,10 @@ class KokoroMainWindow(QMainWindow):
         if not self.router.loopback_running:
             self._refresh_loopback_windows(prefer_hwnd=hwnd)
         self._sync_loopback_ui(force=True)
+        if self._mic_fix_mode == "reset_auto":
+            self.quick_overlay.set_status(
+                False, tr("ov_mic_wrong_out", current=self.config.mic_device)
+            )
 
     @Slot(int, str)
     def _on_overlay_loopback_toggle(self, pid: int, label: str) -> None:
@@ -4185,20 +4237,52 @@ class KokoroMainWindow(QMainWindow):
     # Audio & Models Management
     # =========================================================================
 
-    def _refresh_audio_ui(self) -> None:
-        outputs = list_output_devices()
-        installed, playback_dev, capture_name = detect_virtual_mic_status()
-
+    def _update_mic_banner_status(self) -> None:
+        if not hasattr(self, "mic_banner"):
+            return
+        installed, playback_dev, capture_name = self._cached_vmic_status
+        console_cap, comm_cap = self._cached_win_capture
         if installed and playback_dev and capture_name:
-            self.mic_banner.setObjectName("micBarOk")
-            self.mic_dot.setStyleSheet(status_dot_style("ok"))
-            self.mic_status_label.setText(tr("mic_ready", name=capture_name))
-            self.mic_status_label.setToolTip(capture_name)
-            self.mic_help_label.setText(tr("mic_help_ok", name=capture_name))
-            self.btn_mic_help.setVisible(True)
-            self.mic_help_label.setVisible(self.btn_mic_help.isChecked())
+            cfg_mic = (self.config.mic_device or "").strip()
+            expected_out = playback_dev.name.strip().lower()
+            expected_cap = capture_name.strip().lower()
             self.btn_setup_mic.setObjectName("")
             self.btn_setup_mic.setText(tr("btn_setup"))
+            self.btn_mic_help.setVisible(True)
+            self.mic_help_label.setText(tr("mic_help_ok", name=capture_name))
+            self.mic_help_label.setVisible(self.btn_mic_help.isChecked())
+
+            bad_win = ""
+            if comm_cap and comm_cap.strip().lower() != expected_cap:
+                bad_win = comm_cap.strip()
+            elif console_cap and console_cap.strip().lower() != expected_cap:
+                bad_win = console_cap.strip()
+
+            if cfg_mic and cfg_mic.lower() != expected_out:
+                self.mic_banner.setObjectName("micBarWarn")
+                self.mic_dot.setStyleSheet(status_dot_style("warn"))
+                msg = tr("mic_wrong_out", current=cfg_mic, expected=capture_name)
+                self.mic_status_label.setText(msg)
+                self.mic_status_label.setToolTip(msg)
+                self._mic_fix_mode = "reset_auto"
+                self.btn_fix_mic_route.setText(tr("btn_fix_mic_auto"))
+                self.btn_fix_mic_route.setVisible(True)
+            elif bad_win:
+                self.mic_banner.setObjectName("micBarWarn")
+                self.mic_dot.setStyleSheet(status_dot_style("warn"))
+                msg = tr("mic_win_comm_warn", name=bad_win, expected=capture_name)
+                self.mic_status_label.setText(msg)
+                self.mic_status_label.setToolTip(msg)
+                self._mic_fix_mode = "win_sound"
+                self.btn_fix_mic_route.setText(tr("btn_open_win_sound"))
+                self.btn_fix_mic_route.setVisible(True)
+            else:
+                self.mic_banner.setObjectName("micBarOk")
+                self.mic_dot.setStyleSheet(status_dot_style("ok"))
+                self.mic_status_label.setText(tr("mic_ready", name=capture_name))
+                self.mic_status_label.setToolTip(capture_name)
+                self._mic_fix_mode = ""
+                self.btn_fix_mic_route.setVisible(False)
         else:
             self.mic_banner.setObjectName("micBarWarn")
             self.mic_dot.setStyleSheet(status_dot_style("warn"))
@@ -4209,9 +4293,26 @@ class KokoroMainWindow(QMainWindow):
             self.mic_help_label.setVisible(True)
             self.btn_setup_mic.setObjectName("warnBtn")
             self.btn_setup_mic.setText(tr("btn_install_mic"))
-        for widget in (self.mic_banner, self.btn_setup_mic):
+            self._mic_fix_mode = ""
+            self.btn_fix_mic_route.setVisible(False)
+        for widget in (self.mic_banner, self.btn_setup_mic, self.btn_fix_mic_route):
             widget.style().unpolish(widget)
             widget.style().polish(widget)
+
+    @Slot()
+    def _on_fix_mic_route_clicked(self) -> None:
+        if self._mic_fix_mode == "reset_auto":
+            self.mic_device_combo.setCurrentIndex(0)
+        elif self._mic_fix_mode == "win_sound":
+            try:
+                subprocess.Popen(["control.exe", "mmsys.cpl,,1"])
+            except Exception as exc:
+                QMessageBox.warning(self, tr("status_error_prefix"), f"{exc}")
+
+    def _refresh_audio_ui(self) -> None:
+        outputs = list_output_devices()
+        self._cached_vmic_status = detect_virtual_mic_status()
+        self._cached_win_capture = get_windows_default_capture_names()
 
         self.mic_device_combo.blockSignals(True)
         self.monitor_device_combo.blockSignals(True)
@@ -4236,6 +4337,7 @@ class KokoroMainWindow(QMainWindow):
 
         self.mic_device_combo.blockSignals(False)
         self.monitor_device_combo.blockSignals(False)
+        self._update_mic_banner_status()
 
     @Slot()
     def _on_refresh_audio_clicked(self) -> None:
@@ -5016,6 +5118,7 @@ class KokoroMainWindow(QMainWindow):
         self.bg_vol_val_label.setText(f"{int(self.config.bg_volume * 100)}%")
 
         self._sync_router_settings()
+        self._update_mic_banner_status()
 
         if hasattr(self, "watcher"):
             self.watcher.enabled = self.config.steam_watcher_enabled
@@ -5450,6 +5553,39 @@ class KokoroMainWindow(QMainWindow):
             logged = False
             last_ev = None
             try:
+                # Adaptive live-RTF lead pre-buffer under game/heavy CPU load:
+                # 0 extra delay when live_rtf <= 1.15; buffers up to 1.8s (or 3.5s wait)
+                # during extreme CPU overload so teammates hear zero mid-word gaps.
+                utterance_t0 = time.monotonic()
+                need_lead_buf = False
+                lead_target_sec = 0.24
+                lead_acc: list[tuple[np.ndarray, int]] = []
+                lead_sec = 0.0
+                if self.cpu_scheduler.is_active:
+                    try:
+                        alloc = self.cpu_scheduler.get_allocation(refresh=False)
+                        need_lead_buf = alloc.avg_load_pct >= 65.0 or bool(alloc.active_game_name)
+                    except Exception:
+                        need_lead_buf = False
+
+                def _push_chunk(w_arr: np.ndarray, w_sr: int) -> None:
+                    nonlocal logged, last_ev
+                    if not logged:
+                        ts = datetime.now().strftime("%H:%M:%S")
+                        self.signals.log_entry.emit(f"[{ts}] {text}\n{text}")
+                        logged = True
+                    self.signals.speech_state.emit(True, tr("status_speaking"))
+                    last_ev = self.router.push_voice(
+                        w_arr,
+                        w_sr,
+                        mic_device_name=self.config.mic_device,
+                        mic_volume=self.config.volume,
+                        monitor_enabled=self.config.monitor_enabled,
+                        monitor_device_name=self.config.monitor_device,
+                        monitor_volume=self.config.monitor_volume,
+                        add_tail=False,
+                    )
+
                 while not self._is_cancelled(gen):
                     pkt = chunk_q.get()
                     if pkt is None:
@@ -5459,21 +5595,29 @@ class KokoroMainWindow(QMainWindow):
                     wav, sr = pkt
                     if wav.size == 0:
                         continue
-                    if not logged:
-                        ts = datetime.now().strftime("%H:%M:%S")
-                        self.signals.log_entry.emit(f"[{ts}] {text}\n{text}")
-                        logged = True
-                    self.signals.speech_state.emit(True, tr("status_speaking"))
-                    last_ev = self.router.push_voice(
-                        wav,
-                        sr,
-                        mic_device_name=self.config.mic_device,
-                        mic_volume=self.config.volume,
-                        monitor_enabled=self.config.monitor_enabled,
-                        monitor_device_name=self.config.monitor_device,
-                        monitor_volume=self.config.monitor_volume,
-                        add_tail=False,
-                    )
+                    if need_lead_buf and not logged:
+                        lead_acc.append((wav, sr))
+                        lead_sec += wav.size / float(max(1, sr))
+                        elapsed = time.monotonic() - utterance_t0
+                        live_rtf = elapsed / max(lead_sec, 0.05)
+                        if lead_sec >= lead_target_sec and (
+                            live_rtf <= 1.15 or lead_sec >= 1.8 or elapsed >= 3.5
+                        ):
+                            need_lead_buf = False
+                            for lw, lsr in lead_acc:
+                                if self._is_cancelled(gen):
+                                    break
+                                _push_chunk(lw, lsr)
+                            lead_acc.clear()
+                        continue
+                    _push_chunk(wav, sr)
+
+                if lead_acc and not self._is_cancelled(gen):
+                    for lw, lsr in lead_acc:
+                        if self._is_cancelled(gen):
+                            break
+                        _push_chunk(lw, lsr)
+                    lead_acc.clear()
 
                 if last_ev is not None and not self._is_cancelled(gen):
                     # Small clean silence tail at the very end of the utterance

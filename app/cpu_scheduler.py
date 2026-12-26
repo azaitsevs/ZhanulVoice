@@ -33,6 +33,7 @@ _THREAD_PRIORITY_LOWEST = -2
 _THREAD_PRIORITY_BELOW_NORMAL = -1
 _THREAD_PRIORITY_NORMAL = 0
 _THREAD_PRIORITY_ABOVE_NORMAL = 1
+_THREAD_PRIORITY_HIGHEST = 2
 
 _RELATION_PROCESSOR_CORE = 0
 _ERROR_INSUFFICIENT_BUFFER = 122
@@ -300,8 +301,8 @@ def _set_thread_affinity_and_priority(
     try:
         if skip_high_priority:
             cur_prio = int(k32.GetThreadPriority(h_thread))
-            # Never touch WASAPI / PortAudio / MMCSS real-time audio threads (+1, +2, +15)
-            if cur_prio >= _THREAD_PRIORITY_ABOVE_NORMAL and cur_prio != 0x7FFFFFFF:
+            # Never touch WASAPI / PortAudio / MMCSS real-time audio threads (+2, +15, +18)
+            if cur_prio >= _THREAD_PRIORITY_HIGHEST and cur_prio != 0x7FFFFFFF:
                 return False
         if affinity_mask is not None and affinity_mask > 0:
             k32.SetThreadAffinityMask(h_thread, ctypes.c_size_t(affinity_mask))
@@ -374,7 +375,7 @@ class SmartCpuScheduler:
 
     @property
     def is_active(self) -> bool:
-        return self._compute_device == "cpu" and self._mode in ("auto", "eco")
+        return self._compute_device == "cpu" and self._mode in ("auto", "reserve", "eco")
 
     def register_protected_thread(self, native_tid: int) -> None:
         """Mark a thread (UI, WASAPI audio, playback) so it is NEVER throttled or restricted."""
@@ -395,7 +396,7 @@ class SmartCpuScheduler:
                 self._compute_device = "cpu" if str(compute_device).lower() == "cpu" else "gpu"
             if mode is not None:
                 m = str(mode).lower().strip()
-                self._mode = m if m in ("auto", "eco", "off") else "auto"
+                self._mode = m if m in ("auto", "reserve", "eco", "off") else "auto"
 
             should_monitor = self.is_active
             if should_monitor:
@@ -541,6 +542,46 @@ class SmartCpuScheduler:
 
         scored.sort(key=lambda item: (item[0], -item[1]))  # Tie-break toward higher core indices
 
+        # Precompute game-safe reserved pool excluding Core 0 & Core 1 on >=6C (Core 0 on 3-4C)
+        min_phys = 2 if topo.physical_count >= 6 else (1 if topo.physical_count >= 3 else 0)
+        reserved_pool_mask = 0
+        for phys_idx, lcpus in enumerate(topo.physical_groups):
+            if phys_idx >= min_phys:
+                for c in lcpus:
+                    reserved_pool_mask |= 1 << c
+        if reserved_pool_mask == 0:
+            reserved_pool_mask = self._full_mask
+        reserved_phys_count = max(1, topo.physical_count - min_phys)
+        reserved_threads = min(3, max(2, reserved_phys_count))
+
+        if mode == "reserve":
+            res_scored = [item for item in scored if item[1] >= min_phys] or scored
+            res_chosen = res_scored[: min(reserved_threads, len(res_scored))]
+            res_logical = sorted(item[2] for item in res_chosen)
+            res_mask = 0
+            for lcpu in res_logical:
+                res_mask |= 1 << lcpu
+            if res_mask == 0:
+                res_mask = reserved_pool_mask
+            res_sel_avg = round(
+                sum(item[3] for item in res_chosen) / max(1, len(res_chosen)),
+                1,
+            )
+            return CpuAllocation(
+                mode="reserve",
+                logical_cores=res_logical,
+                affinity_mask=res_mask,
+                num_threads=reserved_threads,
+                avg_load_pct=avg_load,
+                selected_avg_load_pct=res_sel_avg,
+                free_physical_count=free_phys_count,
+                using_ecores=bool(res_chosen) and all(item[4] for item in res_chosen),
+                active_game_name=game_name,
+                per_core_loads=loads,
+                work_pool_mask=reserved_pool_mask,
+                worker_priority=_THREAD_PRIORITY_ABOVE_NORMAL,
+            )
+
         # Determine optimal thread count T without starving either TTS or the game
         phys_n = topo.physical_count
         if mode == "eco":
@@ -599,16 +640,22 @@ class SmartCpuScheduler:
         if mask == 0:
             mask = self._full_mask
 
-        # Under heavy all-core saturation (e.g. Witcher 3 DX12), hard-pinning BELOW_NORMAL workers
-        # to 1-2 busy logical CPUs starves synthesis (6-8s TTFA). Expose a wider game-safe pool
-        # excluding Core 0 (and Core 1 on >=6-core CPUs) so Windows schedules the 2 capped workers
-        # on whichever non-render slot is open without hurting game frame times!
+        # Under heavy all-core saturation (e.g. Squad/Witcher 3 DX12), hard-pinning BELOW_NORMAL
+        # workers to 1-2 busy logical CPUs starves synthesis (RTF 3-4x, multi-second stutters).
+        # Reserve the non-Core-0/1 pool with 3T at ABOVE_NORMAL (+1) while keeping Core 0 & 1
+        # strictly untouched for the game's render thread & Windows audio DPCs.
         saturated = (
             (sel_avg >= 30.0 or avg_load >= 35.0)
             if game_name
             else (sel_avg >= 40.0 or avg_load >= 45.0)
         )
-        if using_ecores:
+        saturated_heavy = sel_avg >= 45.0 or avg_load >= 50.0
+        out_threads = max(1, len(selected_logical))
+        if mode == "auto" and saturated_heavy and not using_ecores:
+            work_pool_mask = reserved_pool_mask
+            worker_priority = _THREAD_PRIORITY_ABOVE_NORMAL
+            out_threads = min(reserved_threads, max(out_threads, reserved_threads))
+        elif using_ecores:
             work_pool_mask = mask
             worker_priority = (
                 _THREAD_PRIORITY_NORMAL
@@ -616,13 +663,7 @@ class SmartCpuScheduler:
                 else _THREAD_PRIORITY_BELOW_NORMAL
             )
         elif saturated or bool(game_name):
-            min_phys = 2 if topo.physical_count >= 6 else (1 if topo.physical_count >= 3 else 0)
-            pool = 0
-            for phys_idx, lcpus in enumerate(topo.physical_groups):
-                if phys_idx >= min_phys:
-                    for c in lcpus:
-                        pool |= 1 << c
-            work_pool_mask = pool if pool else self._full_mask
+            work_pool_mask = reserved_pool_mask
             worker_priority = (
                 _THREAD_PRIORITY_NORMAL
                 if (mode == "auto" and saturated)
@@ -636,7 +677,7 @@ class SmartCpuScheduler:
             mode=mode,
             logical_cores=selected_logical,
             affinity_mask=mask,
-            num_threads=max(1, len(selected_logical)),
+            num_threads=out_threads,
             avg_load_pct=avg_load,
             selected_avg_load_pct=sel_avg,
             free_physical_count=free_phys_count,
@@ -692,11 +733,17 @@ class SmartCpuScheduler:
         torch_mod = sys.modules.get("torch")
         if torch_mod is None:
             return
-        if num_threads == self._last_torch_threads:
+        target = max(1, int(num_threads))
+        try:
+            cur = int(torch_mod.get_num_threads())
+        except Exception:
+            cur = self._last_torch_threads
+        if cur == target:
+            self._last_torch_threads = target
             return
         try:
-            torch_mod.set_num_threads(max(1, int(num_threads)))
-            self._last_torch_threads = int(num_threads)
+            torch_mod.set_num_threads(target)
+            self._last_torch_threads = target
         except Exception:
             pass
 
@@ -722,6 +769,10 @@ class SmartCpuScheduler:
             )
         except Exception:
             return False
+
+    def apply_active_compute_pool(self, alloc: CpuAllocation) -> None:
+        """Apply active reserved/game-safe pool affinity and priority to compute/OpenMP threads."""
+        self._apply_compute_affinity(alloc)
 
     def _apply_compute_affinity(self, alloc: CpuAllocation) -> None:
         """Pin current synthesis worker + native compute pool threads to the active game-safe pool."""
@@ -822,16 +873,25 @@ class SmartCpuScheduler:
                 return f"全部核心 ({self.topology.logical_count}) · 负载 {alloc.avg_load_pct:.0f}%"
             return f"All cores ({self.topology.logical_count}) · load {alloc.avg_load_pct:.0f}%"
 
+        is_reserved = alloc.mode == "reserve" or (
+            alloc.mode == "auto" and alloc.worker_priority >= _THREAD_PRIORITY_ABOVE_NORMAL
+        )
         if lang == "ru":
-            prefix = "E-ядра" if alloc.using_ecores else "Ядра"
             tail = f" · игра: {alloc.active_game_name}" if alloc.active_game_name else f" · CPU {alloc.avg_load_pct:.0f}%"
+            if is_reserved:
+                return f"Резерв [{cores_str}] ({alloc.num_threads} пот., +1){tail}"
+            prefix = "E-ядра" if alloc.using_ecores else "Ядра"
             return f"{prefix} [{cores_str}] ({alloc.num_threads} пот.){tail}"
         if lang == "zh":
-            prefix = "E核" if alloc.using_ecores else "空闲核"
             tail = f" · 游戏: {alloc.active_game_name}" if alloc.active_game_name else f" · CPU {alloc.avg_load_pct:.0f}%"
+            if is_reserved:
+                return f"预留 [{cores_str}] ({alloc.num_threads}线程, +1){tail}"
+            prefix = "E核" if alloc.using_ecores else "空闲核"
             return f"{prefix} [{cores_str}] ({alloc.num_threads}线程){tail}"
-        prefix = "E-cores" if alloc.using_ecores else "Free cores"
         tail = f" · game: {alloc.active_game_name}" if alloc.active_game_name else f" · CPU {alloc.avg_load_pct:.0f}%"
+        if is_reserved:
+            return f"Reserved [{cores_str}] ({alloc.num_threads}T, +1){tail}"
+        prefix = "E-cores" if alloc.using_ecores else "Free cores"
         return f"{prefix} [{cores_str}] ({alloc.num_threads}T){tail}"
 
 

@@ -55,7 +55,7 @@ ZhanulVoice combines local AI speech synthesis & voice cloning, a 9-slot soundbo
       <h4>Why It Stands Out</h4>
       <ul>
         <li>100% local & free for personal use (Source-Available) — no tokens, cloud APIs, or subscriptions.</li>
-        <li>Smart Game-Aware CPU scheduler (auto-picks free cores / Intel E-cores so TTS never fights your game for FPS) + automatic in-app NVIDIA CUDA setup.</li>
+        <li>Smart Game-Aware CPU scheduler (Reserved zero-lag 3T pool + Windows MMCSS Pro Audio + auto-picks free cores / Intel E-cores) + automatic AGC 100% mic volume lock &amp; in-app NVIDIA CUDA setup.</li>
         <li>Customizable no-focus overlay (default <code>`</code> or any key/combo) via WS_EX_NOACTIVATE + dual-layer WH_KEYBOARD_LL / RegisterHotKey &amp; DX12 Z-order hardening.</li>
         <li>WASAPI Process Loopback + Auto-Ducking + 1-click ZhanulMicro install preserving default headphones.</li>
       </ul>

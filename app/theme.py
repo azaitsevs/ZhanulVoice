@@ -1345,7 +1345,7 @@ QLineEdit {{
     font-size: 14px;
     selection-background-color: {t.accent};
 }}
-QLineEdit:focus {{
+QLineEdit:focus, QLineEdit[textMode="true"] {{
     border-color: {t.focus_ring};
 }}
 QComboBox {{

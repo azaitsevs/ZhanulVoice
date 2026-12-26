@@ -55,7 +55,7 @@ ZhanulVoice 将本地 AI 语音合成、声音克隆、9 槽位音效板、循�
       <h4>核心优势</h4>
       <ul>
         <li>100% 本地运行且个人免费使用（源码可见），无需云端 API 或订阅费用。</li>
-        <li>智能游戏感知 CPU 调度（自动检测空闲核心 / Intel E 核，避免与游戏争夺帧率）+ 内置 NVIDIA CUDA 自动安装与代理/镜像手动安装向导。</li>
+        <li>智能游戏感知 CPU 调度（预留零卡顿 3 线程核心池 + Windows MMCSS Pro Audio + 自动识别空闲核心 / Intel E 核）+ 自动锁定 100% 虚拟麦克风音量防 AGC 压低及内置 NVIDIA CUDA 安装向导。</li>
         <li>基于 WS_EX_NOACTIVATE 的自定义快捷键浮层（默认 <code>`</code>）+ WH_KEYBOARD_LL / RegisterHotKey 双重捕获与 DX12 置顶强化，游戏不最小化、不暂停。</li>
         <li>WASAPI 进程回环 + 自动闪避 Auto-Ducking + 一键安装 ZhanulMicro 且保留原默认耳机。</li>
       </ul>

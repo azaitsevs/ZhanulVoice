@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QStyle,
     QStyleOptionComboBox,
     QStyleOptionViewItem,
@@ -797,3 +798,32 @@ class SmoothPillButton(QPushButton):
         elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, text_rect.width())
         p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
         p.end()
+
+
+class ScrollWheelGuard(QObject):
+    """Prevent unfocused QComboBox/QSlider controls inside QScrollArea from hijacking page scroll."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            if isinstance(obj, QComboBox):
+                view = obj.view()
+                if view is None or not view.isVisible():
+                    event.ignore()
+                    return True
+            elif isinstance(obj, QSlider):
+                if not obj.hasFocus():
+                    event.ignore()
+                    return True
+        return super().eventFilter(obj, event)
+
+
+def install_scroll_wheel_guard(root: QWidget) -> ScrollWheelGuard:
+    """Install ScrollWheelGuard on every QComboBox and QSlider inside `root`."""
+    guard = ScrollWheelGuard(root)
+    for combo in root.findChildren(QComboBox):
+        combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        combo.installEventFilter(guard)
+    for slider in root.findChildren(QSlider):
+        slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        slider.installEventFilter(guard)
+    return guard

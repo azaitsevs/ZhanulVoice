@@ -68,6 +68,7 @@ from app.ui_widgets import (
     apply_smooth_app_font,
     apply_win11_window_chrome,
     enable_crisp_windows_fontengine,
+    install_scroll_wheel_guard,
     style_dialog_chrome,
 )
 from app.voice_fx import apply_voice_fx
@@ -596,6 +597,7 @@ class VoiceClonerWindow(QMainWindow):
         main_layout.addWidget(footer_frame)
 
         self._configure_tab_order()
+        self._wheel_guard = install_scroll_wheel_guard(self)
 
     def _configure_tab_order(self) -> None:
         order = [

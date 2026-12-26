@@ -496,6 +496,12 @@ class PocketFastRunner:
                     if not (cancel_evt.is_set() or (cancel_check is not None and cancel_check())):
                         text_emb = fl.conditioner(prepared)
                         _ = self._flow_transformer_eager(text_emb, kv_caches, prompt_len)
+                        sched_alloc = job.get("sched_alloc")
+                        if sched_alloc is not None:
+                            try:
+                                get_cpu_scheduler().apply_active_compute_pool(sched_alloc)
+                            except Exception:
+                                pass
                         base_off = prompt_len + token_count
 
                         cur_in = fl.bos_emb.view(1, 1, -1)
@@ -551,6 +557,7 @@ class PocketFastRunner:
                 if gen_done_evt is not None:
                     gen_done_evt.set()
                 job = None
+                sched_alloc = None
                 fl = None
                 prepared = None
                 kv_caches = None
@@ -993,11 +1000,18 @@ class PocketFastRunner:
         sched = get_cpu_scheduler()
         alloc = sched.get_allocation(refresh=False)
         saturated = alloc.selected_avg_load_pct >= 40.0 or alloc.avg_load_pct >= 45.0
-        is_split = sched.is_active and (
-            bool(alloc.active_game_name)
-            or alloc.mode == "eco"
-            or alloc.num_threads <= 2
-            or saturated
+        use_reserved_pool = sched.is_active and (
+            alloc.mode == "reserve" or alloc.worker_priority >= 1
+        )
+        is_split = (
+            sched.is_active
+            and not use_reserved_pool
+            and (
+                bool(alloc.active_game_name)
+                or alloc.mode == "eco"
+                or alloc.num_threads <= 2
+                or saturated
+            )
         )
         worker_prio = alloc.worker_priority
         pool_mask = alloc.work_pool_mask or alloc.affinity_mask
@@ -1015,6 +1029,8 @@ class PocketFastRunner:
                 dec_mask = 1 << alloc.logical_cores[1]
         else:
             sched.set_torch_threads_override(min(3, max(2, alloc.num_threads)))
+            if sched.is_active:
+                sched.apply_active_compute_pool(alloc)
             pin_mask = pool_mask if sched.is_active else None
             gen_mask = pin_mask
             dec_mask = pin_mask
@@ -1109,6 +1125,7 @@ class PocketFastRunner:
             "cancel_evt": cancel_evt,
             "cancel_check": cancel_check,
             "gen_done_evt": gen_done_evt,
+            "sched_alloc": alloc if (sched.is_active and use_reserved_pool) else None,
         }
 
         with self._cpu_pool_lock:

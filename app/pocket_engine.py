@@ -22,7 +22,7 @@ from app.ruaccent_shared import (
     process_russian_stress,
 )
 from app.tts_engine import _split_chunks, preprocess_text
-from app.voice_fx import _phase_vocoder_stretch, normalize_voice_level
+from app.voice_fx import StreamingLeveler, _phase_vocoder_stretch, normalize_voice_level
 
 POCKET_MODELS_DIR = POCKET_MODELS_ROOT
 POCKET_VOICES_DIR = POCKET_MODELS_DIR / "voices"
@@ -147,6 +147,7 @@ class PocketRuEngine:
         self._voice_states_max: int = 8
         self._phrase_cache: "OrderedDict[Tuple[str, str, int, int], np.ndarray]" = OrderedDict()
         self._phrase_cache_max: int = 64
+        self._voice_stream_gain: Dict[str, float] = {}
         self._voices_cache: Tuple[float, Dict[str, Dict[str, str]]] = (0.0, {})
         self._fast_runner = None
         self._ready = False
@@ -729,6 +730,14 @@ class PocketRuEngine:
                         yield out_pkt, SAMPLE_RATE
                     continue
 
+                leveler = StreamingLeveler(
+                    SAMPLE_RATE,
+                    target_rms=0.14,
+                    init_gain=self._voice_stream_gain.get(voice_cache_key, 2.2),
+                    min_gain=0.85,
+                    max_gain=3.6,
+                )
+
                 if use_fast:
                     yielded_any = False
                     try:
@@ -740,10 +749,12 @@ class PocketRuEngine:
                             arr = chunk_tensor.detach().float().cpu().numpy().squeeze()
                             if arr.ndim != 1 or arr.size == 0:
                                 continue
-                            pkt = np.clip(arr.astype(np.float32, copy=False) * 1.15, -0.95, 0.95)
+                            pkt = leveler.process(arr)
                             yielded_any = True
                             _record(pkt)
                             yield pkt, SAMPLE_RATE
+                        if leveler.calibrated:
+                            self._voice_stream_gain[voice_cache_key] = leveler.gain
                         continue
                     except Exception as exc:
                         if yielded_any:
@@ -770,19 +781,21 @@ class PocketRuEngine:
                             acc_chunks.clear()
                             acc_len = 0
                             first_sent = True
-                            out_pkt = np.clip(pkt * 1.15, -0.95, 0.95)
+                            out_pkt = leveler.process(pkt)
                             _record(out_pkt)
                             yield out_pkt, SAMPLE_RATE
                     else:
-                        out_pkt = np.clip(arr.astype(np.float32) * 1.15, -0.95, 0.95)
+                        out_pkt = leveler.process(arr)
                         _record(out_pkt)
                         yield out_pkt, SAMPLE_RATE
 
                 if acc_chunks:
                     pkt = np.concatenate(acc_chunks).astype(np.float32)
-                    out_pkt = np.clip(pkt * 1.15, -0.95, 0.95)
+                    out_pkt = leveler.process(pkt)
                     _record(out_pkt)
                     yield out_pkt, SAMPLE_RATE
+                if leveler.calibrated:
+                    self._voice_stream_gain[voice_cache_key] = leveler.gain
 
             # Store ONLY completely finished short phrases in RAM LRU cache (0 ms repeat playback)
             if should_cache and cached_parts:

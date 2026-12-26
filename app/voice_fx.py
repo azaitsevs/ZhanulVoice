@@ -137,6 +137,21 @@ def apply_brightness(audio: np.ndarray, sample_rate: int, brightness: float) -> 
     return sosfilt(sos, audio.astype(np.float64)).astype(np.float32)
 
 
+def _soft_clip(
+    audio: np.ndarray, threshold: float = 0.85, ceiling: float = 0.95
+) -> np.ndarray:
+    ax = np.abs(audio)
+    over = ax > threshold
+    if not np.any(over):
+        return audio.astype(np.float32, copy=False)
+    out = audio.astype(np.float32, copy=True)
+    span = max(1e-4, ceiling - threshold)
+    out[over] = np.sign(out[over]) * (
+        threshold + span * np.tanh((ax[over] - threshold) / span)
+    )
+    return out
+
+
 def normalize_voice_level(audio: np.ndarray, target_rms: float = 0.14) -> np.ndarray:
     if audio.size == 0:
         return audio.astype(np.float32)
@@ -151,6 +166,72 @@ def normalize_voice_level(audio: np.ndarray, target_rms: float = 0.14) -> np.nda
     if peak > 0.95:
         out *= 0.95 / peak
     return out
+
+
+class StreamingLeveler:
+    """Zero-latency click-free vocal leveler matching `normalize_voice_level(target_rms=0.14)`."""
+
+    def __init__(
+        self,
+        sample_rate: int = 24000,
+        *,
+        target_rms: float = 0.14,
+        init_gain: float = 1.15,
+        min_gain: float = 0.85,
+        max_gain: float = 3.6,
+        ramp_sec: float = 0.015,
+    ) -> None:
+        self.sample_rate = max(4000, int(sample_rate))
+        self.target_rms = float(target_rms)
+        self.min_gain = float(min_gain)
+        self.max_gain = float(max_gain)
+        self.gain = float(np.clip(init_gain, self.min_gain, self.max_gain))
+        self.calibrated = False
+        self._ramp_samples = max(64, int(round(self.sample_rate * max(0.005, ramp_sec))))
+        self._min_active = max(240, int(round(self.sample_rate * 0.025)))
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        if chunk.size == 0:
+            return chunk.astype(np.float32, copy=False)
+        arr = np.asarray(chunk, dtype=np.float32)
+        if not np.isfinite(arr).all():
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+
+        prev_gain = self.gain
+        new_gain = prev_gain
+        peak = float(np.max(np.abs(arr)))
+        if peak > 1e-4:
+            gate = 0.004
+            active = arr[np.abs(arr) >= gate]
+            if active.size >= min(arr.size, self._min_active):
+                act_rms = float(np.sqrt(np.mean(active ** 2)))
+                if act_rms > 1e-4:
+                    desired = (self.target_rms * 1.15) / act_rms
+                    desired = min(desired, 1.40 / peak)
+                    desired = float(np.clip(desired, self.min_gain, self.max_gain))
+                    if not self.calibrated:
+                        if arr.size >= int(self.sample_rate * 0.25):
+                            new_gain = desired
+                        else:
+                            new_gain = prev_gain + 0.85 * (desired - prev_gain)
+                        self.calibrated = True
+                    else:
+                        alpha = 0.15 if desired >= prev_gain else 0.25
+                        new_gain = prev_gain + alpha * (desired - prev_gain)
+                    new_gain = float(np.clip(new_gain, self.min_gain, self.max_gain))
+
+        if abs(new_gain - prev_gain) > 1e-3 and arr.size > 1:
+            n_ramp = min(arr.size, self._ramp_samples)
+            out = arr.astype(np.float32, copy=True)
+            ramp = np.linspace(prev_gain, new_gain, n_ramp, dtype=np.float32)
+            out[:n_ramp] *= ramp
+            if n_ramp < arr.size:
+                out[n_ramp:] *= new_gain
+        else:
+            out = (arr * new_gain).astype(np.float32, copy=False)
+
+        self.gain = new_gain
+        return _soft_clip(out, threshold=0.85, ceiling=0.95)
 
 
 def apply_voice_fx(
@@ -185,7 +266,7 @@ def apply_voice_fx(
         return normalize_voice_level(out)
     if not np.isfinite(out).all():
         out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.clip(out * 1.15, -0.95, 0.95).astype(np.float32, copy=False)
+    return np.clip(out, -0.98, 0.98).astype(np.float32, copy=False)
 
 
 class StreamingVoiceFx:
@@ -226,6 +307,13 @@ class StreamingVoiceFx:
         self._raw_carry: np.ndarray = np.zeros(0, dtype=np.float32)
         self._prev_tail: np.ndarray = np.zeros(0, dtype=np.float32)
         self._emitted_any: bool = False
+        self._leveler = StreamingLeveler(
+            self.sample_rate,
+            target_rms=0.14,
+            init_gain=1.25,
+            min_gain=0.85,
+            max_gain=4.0,
+        )
 
     def _run_fx(self, data: np.ndarray, *, normalize: bool) -> np.ndarray:
         return apply_voice_fx(
@@ -267,7 +355,7 @@ class StreamingVoiceFx:
             self._raw_buf = self._raw_buf[need:]
 
             if not self._emitted_any:
-                proc = self._run_fx(block, normalize=False)
+                proc = self._leveler.process(self._run_fx(block, normalize=False))
                 if proc.size > self.xfade_samples:
                     outputs.append(proc[: -self.xfade_samples])
                     self._prev_tail = proc[-self.xfade_samples :].copy()
@@ -281,7 +369,7 @@ class StreamingVoiceFx:
                     if self._raw_carry.size > 0
                     else block
                 )
-                proc = self._run_fx(seg, normalize=False)
+                proc = self._leveler.process(self._run_fx(seg, normalize=False))
                 if proc.size > self.xfade_samples:
                     body = proc[: -self.xfade_samples]
                     new_tail = proc[-self.xfade_samples :].copy()
@@ -314,7 +402,7 @@ class StreamingVoiceFx:
                 if self._raw_carry.size > 0
                 else self._raw_buf
             )
-            proc = self._run_fx(seg, normalize=False)
+            proc = self._leveler.process(self._run_fx(seg, normalize=False))
             if self._prev_tail.size > 0:
                 proc = self._crossfade(self._prev_tail, proc)
             if proc.size > 0:
