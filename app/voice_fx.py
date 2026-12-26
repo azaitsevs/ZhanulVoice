@@ -52,11 +52,11 @@ def _phase_vocoder_stretch(y: np.ndarray, rate: float, n_fft: int = 1024, hop: i
     )
     spec = np.fft.rfft(frames, axis=1)
 
-    time_steps = np.arange(0.0, n_frames - 1, rate, dtype=np.float64)
-    if time_steps.size < 2:
-        return arr
+    target_len = max(1, int(round(arr.size / float(rate))))
+    n_out_frames = max(2, int(round(target_len / float(hop))) + 1)
+    time_steps = np.linspace(0.0, float(n_frames - 1), n_out_frames, dtype=np.float64)
 
-    i0 = time_steps.astype(np.int64)
+    i0 = np.minimum(time_steps.astype(np.int64), n_frames - 1)
     i1 = np.minimum(i0 + 1, n_frames - 1)
     frac = (time_steps - i0).astype(np.float32)[:, None]
 
@@ -72,7 +72,6 @@ def _phase_vocoder_stretch(y: np.ndarray, rate: float, n_fft: int = 1024, hop: i
     out_spec = (mag * np.exp(1j * phase_acc)).astype(np.complex64, copy=False)
     inv_frames = np.fft.irfft(out_spec, n=n_fft, axis=1).astype(np.float32) * window[None, :]
 
-    n_out_frames = len(time_steps)
     out_len = (n_out_frames - 1) * hop + n_fft
     out = np.zeros(out_len, dtype=np.float32)
     norm = np.zeros(out_len, dtype=np.float32)
@@ -96,8 +95,8 @@ def _phase_vocoder_stretch(y: np.ndarray, rate: float, n_fft: int = 1024, hop: i
 
     mask = norm > 1e-6
     out[mask] /= norm[mask]
-    trim = min(pad, out.size // 4)
-    return out[trim : max(trim + 1, out.size - trim)].astype(np.float32, copy=False)
+    start_trim = min(pad, max(0, out.size - target_len))
+    return out[start_trim : start_trim + target_len].astype(np.float32, copy=False)
 
 
 def _resample_pitch(audio: np.ndarray, sample_rate: int, factor: float) -> np.ndarray:
@@ -203,7 +202,7 @@ class StreamingVoiceFx:
         pitch_semitones: float = 0.0,
         brightness: float = 0.0,
         block_sec: float = 0.64,
-        first_block_sec: float = 0.40,
+        first_block_sec: float = 0.50,
         overlap_sec: float = 0.06,
         xfade_sec: float = 0.03,
     ) -> None:

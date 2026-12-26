@@ -177,6 +177,7 @@ public static class KokoroAudioSetup
         // flow: 0 = Render (Playback), 1 = Capture (Recording / Microphone)
         for (int flow = 0; flow <= 1; flow++)
         {
+            int renderRenamed = 0;
             IMMDeviceCollection col;
             if (enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, out col) != 0) continue;
             uint count;
@@ -197,7 +198,16 @@ public static class KokoroAudioSetup
                               || desc.IndexOf("ZhanulMicro", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (!isVBCable) continue;
 
-                string targetName = (flow == 1) ? "ZhanulMicro" : "ZhanulMicro Input";
+                string targetName;
+                if (flow == 1)
+                {
+                    targetName = "ZhanulMicro";
+                }
+                else
+                {
+                    targetName = (renderRenamed == 0) ? "ZhanulMicro Input" : "ZhanulMicro Input (Aux)";
+                    renderRenamed++;
+                }
                 IPropertyStore rwStore;
                 if (dev.OpenPropertyStore(STGM_READWRITE, out rwStore) == 0)
                 {

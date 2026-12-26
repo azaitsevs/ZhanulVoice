@@ -603,7 +603,11 @@ class SmartCpuScheduler:
         # to 1-2 busy logical CPUs starves synthesis (6-8s TTFA). Expose a wider game-safe pool
         # excluding Core 0 (and Core 1 on >=6-core CPUs) so Windows schedules the 2 capped workers
         # on whichever non-render slot is open without hurting game frame times!
-        saturated = (sel_avg >= 40.0) or (avg_load >= 45.0)
+        saturated = (
+            (sel_avg >= 30.0 or avg_load >= 35.0)
+            if game_name
+            else (sel_avg >= 40.0 or avg_load >= 45.0)
+        )
         if using_ecores:
             work_pool_mask = mask
             worker_priority = (

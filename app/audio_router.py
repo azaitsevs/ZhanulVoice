@@ -29,10 +29,13 @@ COM_PYCAW_LOCK = threading.Lock()
 
 
 def isolate_kokoromicro_sessions() -> int:
-    """Mute all non-ZhanulVoice audio sessions on ZhanulMicro / KokoroMicro / VB-Cable render endpoints.
+    """Unmute virtual-mic endpoints and mute all non-ZhanulVoice sessions on them.
 
-    Guarantees that ONLY audio from this process enters the virtual microphone
-    — never PC audio, games, or friends' voices.
+    Guarantees that:
+      - ZhanulMicro / KokoroMicro / VB-Cable Render & Capture endpoints are not master-muted
+        or left near 0% volume in Windows.
+      - ONLY audio from this process enters the virtual microphone (never PC audio, games,
+        or friends' voices).
     """
     muted = 0
     with COM_PYCAW_LOCK:
@@ -41,13 +44,14 @@ def isolate_kokoromicro_sessions() -> int:
             from pycaw.constants import DEVICE_STATE, EDataFlow
             from pycaw.pycaw import (
                 AudioUtilities,
+                IAudioEndpointVolume,
                 IAudioSessionControl2,
                 IAudioSessionManager2,
                 ISimpleAudioVolume,
             )
 
             comtypes.CoInitialize()
-            devs = mgr = enum = ctl = ctl2 = vol = None
+            devs = cap_devs = mgr = enum = ctl = ctl2 = vol = epv = None
             try:
                 own_pid = os.getpid()
                 devs = AudioUtilities.GetAllDevices(
@@ -62,6 +66,19 @@ def isolate_kokoromicro_sessions() -> int:
                     ):
                         continue
                     raw = getattr(d, "_dev", d)
+                    epv = None
+                    try:
+                        epv = raw.Activate(
+                            IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
+                        ).QueryInterface(IAudioEndpointVolume)
+                        if epv.GetMute():
+                            epv.SetMute(0, None)
+                        if epv.GetMasterVolumeLevelScalar() < 0.05:
+                            epv.SetMasterVolumeLevelScalar(1.0, None)
+                    except Exception:
+                        pass
+                    finally:
+                        epv = None
                     mgr = raw.Activate(
                         IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
                     ).QueryInterface(IAudioSessionManager2)
@@ -76,8 +93,39 @@ def isolate_kokoromicro_sessions() -> int:
                             muted += 1
                         else:
                             vol.SetMute(0, None)
+                            try:
+                                if vol.GetMasterVolume() < 0.05:
+                                    vol.SetMasterVolume(1.0, None)
+                            except Exception:
+                                pass
+
+                cap_devs = AudioUtilities.GetAllDevices(
+                    data_flow=EDataFlow.eCapture.value,
+                    device_state=DEVICE_STATE.ACTIVE.value,
+                )
+                for d in cap_devs:
+                    name = (getattr(d, "FriendlyName", "") or "").lower()
+                    if not any(
+                        k in name
+                        for k in ("zhanulmicro", "kokoromicro", "vb-audio virtual cable", "cable output")
+                    ):
+                        continue
+                    raw = getattr(d, "_dev", d)
+                    epv = None
+                    try:
+                        epv = raw.Activate(
+                            IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None
+                        ).QueryInterface(IAudioEndpointVolume)
+                        if epv.GetMute():
+                            epv.SetMute(0, None)
+                        if epv.GetMasterVolumeLevelScalar() < 0.05:
+                            epv.SetMasterVolumeLevelScalar(1.0, None)
+                    except Exception:
+                        pass
+                    finally:
+                        epv = None
             finally:
-                devs = mgr = enum = ctl = ctl2 = vol = None
+                devs = cap_devs = mgr = enum = ctl = ctl2 = vol = epv = None
                 comtypes.CoUninitialize()
         except Exception:
             pass
@@ -204,13 +252,152 @@ def _open_output_stream(
             )
 
 
+_PA_REFRESH_GEN: int = 0
+_VMIC_PROBE_LOCK = threading.Lock()
+_VMIC_PROBE_CACHE: dict[Tuple[int, str], int] = {}
+
+
 def refresh_audio_devices() -> None:
     """Re-initialize PortAudio so newly installed/renamed devices appear without restarting."""
+    global _PA_REFRESH_GEN
     try:
         sd._terminate()
         sd._initialize()
     except Exception:
         pass
+    with _VMIC_PROBE_LOCK:
+        _PA_REFRESH_GEN += 1
+
+
+def _find_same_name_wasapi_outputs(target_name: str) -> List[AudioDeviceInfo]:
+    """Return all WASAPI output endpoints sharing the exact same friendly name."""
+    if not target_name:
+        return []
+    key = target_name.strip().lower()
+    matches: List[AudioDeviceInfo] = []
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        for idx, dev in enumerate(devices):
+            if int(dev.get("max_output_channels", 0)) <= 0:
+                continue
+            api_idx = int(dev.get("hostapi", -1))
+            if api_idx < 0 or api_idx >= len(hostapis):
+                continue
+            api_name = str(hostapis[api_idx].get("name", ""))
+            if "wasapi" not in api_name.lower():
+                continue
+            name = str(dev.get("name", ""))
+            if name.strip().lower() == key:
+                matches.append(
+                    AudioDeviceInfo(
+                        index=idx,
+                        name=name,
+                        hostapi_name=api_name,
+                        max_output_channels=int(dev["max_output_channels"]),
+                        max_input_channels=int(dev["max_input_channels"]),
+                        default_samplerate=float(dev["default_samplerate"]),
+                    )
+                )
+    except Exception:
+        return []
+    return matches
+
+
+def _find_virtual_mic_capture_index() -> Optional[int]:
+    try:
+        inputs = list_input_devices()
+        for pattern in ("zhanulmicro", "kokoromicro", "cable output", "vb-audio virtual cable"):
+            for d in inputs:
+                if pattern in d.name.lower() and "wasapi" in d.hostapi_name.lower():
+                    return d.index
+        for pattern in ("zhanulmicro", "kokoromicro", "cable output", "vb-audio virtual cable"):
+            for d in inputs:
+                if pattern in d.name.lower():
+                    return d.index
+    except Exception:
+        pass
+    return None
+
+
+def _probe_virtual_mic_candidates(
+    candidates: List[AudioDeviceInfo], capture_idx: Optional[int]
+) -> Optional[AudioDeviceInfo]:
+    """Disambiguate duplicate same-name WASAPI virtual-mic render pins via inaudible 19.5 kHz pilot."""
+    if not candidates:
+        return None
+    if len(candidates) == 1 or capture_idx is None:
+        return candidates[0]
+
+    cache_key = (_PA_REFRESH_GEN, candidates[0].name.strip().lower())
+    with _VMIC_PROBE_LOCK:
+        cached_idx = _VMIC_PROBE_CACHE.get(cache_key)
+    if cached_idx is not None:
+        for cand in candidates:
+            if cand.index == cached_idx:
+                return cand
+
+    # Ensure virtual mic endpoints/sessions are unmuted before testing pilot routing
+    isolate_kokoromicro_sessions()
+
+    sr = MIXER_SR
+    dur = 0.12
+    n_samples = int(sr * dur)
+    t = np.linspace(0.0, dur, n_samples, endpoint=False, dtype=np.float32)
+    env = np.hanning(n_samples).astype(np.float32)
+    pilot = (0.06 * np.sin(2.0 * np.pi * 19500.0 * t) * env).astype(np.float32)
+    stereo_pilot = np.column_stack([pilot, pilot])
+
+    best_cand: Optional[AudioDeviceInfo] = None
+    best_energy = 0.0
+    for cand in candidates:
+        rec_parts: List[np.ndarray] = []
+
+        def _cb(indata, frames, ti, status):
+            rec_parts.append(indata.copy())
+
+        try:
+            cand_sr = int(cand.default_samplerate) or sr
+            cand_ch = min(2, max(1, cand.max_output_channels))
+            tx = stereo_pilot if cand_ch == 2 else pilot.reshape(-1, 1)
+            if cand_sr != sr:
+                tx_mono = _resample_mono(pilot, sr, cand_sr)
+                tx = _to_channels(tx_mono, cand_ch)
+            with sd.InputStream(
+                device=capture_idx,
+                samplerate=sr,
+                channels=2,
+                dtype="float32",
+                callback=_cb,
+            ):
+                with sd.OutputStream(
+                    device=cand.index,
+                    samplerate=cand_sr,
+                    channels=cand_ch,
+                    dtype="float32",
+                    latency=0.04,
+                    blocksize=0,
+                ) as ost:
+                    ost.write(np.ascontiguousarray(tx, dtype=np.float32))
+                time.sleep(0.06)
+            if rec_parts:
+                arr = np.concatenate(rec_parts, axis=0)
+                mono = np.mean(arr, axis=1)
+                if mono.size >= 512:
+                    spec = np.abs(np.fft.rfft(mono)) / float(mono.size)
+                    freqs = np.fft.rfftfreq(mono.size, d=1.0 / float(sr))
+                    band = (freqs >= 19000.0) & (freqs <= 20000.0)
+                    energy = float(np.max(spec[band])) if np.any(band) else 0.0
+                    if energy > best_energy:
+                        best_energy = energy
+                        best_cand = cand
+        except Exception:
+            continue
+
+    winner = best_cand if (best_cand is not None and best_energy > 1e-4) else candidates[0]
+    with _VMIC_PROBE_LOCK:
+        _VMIC_PROBE_CACHE[cache_key] = winner.index
+    return winner
 
 
 def list_output_devices() -> List[AudioDeviceInfo]:
@@ -943,6 +1130,19 @@ class AudioRouter:
 
         return mon_idx, mon_sr, mon_ch
 
+    def _default_speaker_missing_in_pa(self) -> bool:
+        """True when following Windows default output and PortAudio does not yet list it."""
+        with self._lock:
+            if not (self._monitor_enabled or self._mic_preview):
+                return False
+            if self._monitor_device_name:
+                return False
+            def_spk_name = self._default_spk_name
+        if not def_spk_name:
+            return False
+        outputs = list_output_devices()
+        return find_device_by_name(def_spk_name, outputs) is None
+
     def _resolve_devices(self) -> Tuple[Optional[int], int, Optional[int], int, int]:
         outputs = list_output_devices()
         with self._lock:
@@ -952,6 +1152,14 @@ class AudioRouter:
         if mic_dev is None:
             _, detected, _ = detect_virtual_mic_status()
             mic_dev = detected
+
+        if mic_dev is not None and "wasapi" in mic_dev.hostapi_name.lower():
+            siblings = _find_same_name_wasapi_outputs(mic_dev.name)
+            if len(siblings) >= 2:
+                cap_idx = _find_virtual_mic_capture_index()
+                probed = _probe_virtual_mic_candidates(siblings, cap_idx)
+                if probed is not None:
+                    mic_dev = probed
 
         mic_idx = mic_dev.index if mic_dev is not None else None
         mic_ch = min(2, max(1, mic_dev.max_output_channels)) if mic_dev is not None else 2
@@ -1088,6 +1296,9 @@ class AudioRouter:
             band_slices.append((min(i0, freqs.size - 1), min(i1, freqs.size)))
         no_dev_retries: int = 0
         mon_closing_threads: List[threading.Thread] = []
+        pending_pa_refresh_idle: bool = False
+        mon_consec_fails: int = 0
+        last_auto_pa_refresh: float = 0.0
         try:
             while not self._shutdown:
                 mic_stream = None
@@ -1098,12 +1309,13 @@ class AudioRouter:
                 mon_retry_after: float = 0.0
                 mon_backoff_sec: float = 1.5
                 mon_started_at: float = 0.0
+                pre_mon_buf: Deque[np.ndarray] = deque(maxlen=25)
 
                 def _prune_closing_mon() -> None:
                     mon_closing_threads[:] = [t for t in mon_closing_threads if t.is_alive()]
 
                 def _start_mon(m_idx: int, m_sr: int, m_ch: int):
-                    q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=12)
+                    q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=40)
                     stop_ev = threading.Event()
                     state: dict[str, bool] = {"failed": False}
 
@@ -1115,18 +1327,59 @@ class AudioRouter:
                             pass
                         _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
                         stream = None
+                        need_fade_in = False
+                        fade_len = max(64, int(round(m_sr * 0.010)))
+
+                        def _trim_backlog(*, allow_speech_drop: bool = True) -> bool:
+                            nonlocal need_fade_in
+                            with q.mutex:
+                                if len(q.queue) <= 16:
+                                    return True
+                                # Step 1: drop leading silent blocks first (up to 8 blocks left)
+                                while len(q.queue) > 8:
+                                    head = q.queue[0]
+                                    if head is None:
+                                        return False
+                                    if float(np.max(np.abs(head))) >= 1e-4:
+                                        break
+                                    q.queue.popleft()
+                                # Step 2: ONLY on true runaway stall/drift (>34 active blocks / >680ms),
+                                # jump cleanly to 12 blocks (240ms) with a 10ms fade-in.
+                                # Never drop word 1 during normal ~450ms cold Bluetooth wakes!
+                                if allow_speech_drop and len(q.queue) > 34:
+                                    while len(q.queue) > 12:
+                                        if q.queue[0] is None:
+                                            return False
+                                        q.queue.popleft()
+                                    need_fade_in = True
+                                q.not_full.notify_all()
+                            return True
+
                         try:
+                            mon_blk = max(
+                                256, int(round(BLOCK_SIZE * m_sr / float(MIXER_SR)))
+                            )
                             stream = _open_output_stream(
-                                m_idx, m_sr, m_ch, latency=0.06, blocksize=0
+                                m_idx, m_sr, m_ch, latency=0.10, blocksize=mon_blk
                             )
                             stream.start()
+                            if not _trim_backlog(allow_speech_drop=False):
+                                return
                             while not stop_ev.is_set():
+                                if not _trim_backlog(allow_speech_drop=True):
+                                    break
                                 try:
                                     blk = q.get(timeout=0.15)
                                 except queue.Empty:
                                     continue
                                 if blk is None or stop_ev.is_set():
                                     break
+                                if need_fade_in and blk.shape[0] > 0:
+                                    need_fade_in = False
+                                    fn = min(fade_len, int(blk.shape[0]))
+                                    ramp = np.linspace(0.0, 1.0, fn, dtype=np.float32)
+                                    blk = blk.copy()
+                                    blk[:fn] *= ramp[:, None]
                                 stream.write(blk)
                         except Exception as exc:
                             state["failed"] = True
@@ -1228,6 +1481,13 @@ class AudioRouter:
                         )
                         mic_stream.start()
                         no_dev_retries = 0
+                        if has_virtual_mic:
+                            # Immediately unmute master & own session without blocking _mixer_loop()
+                            threading.Thread(
+                                target=isolate_kokoromicro_sessions,
+                                name="AudioRouterUnmute",
+                                daemon=True,
+                            ).start()
                     else:
                         if keepalive_on and not self._shutdown:
                             no_dev_retries += 1
@@ -1285,6 +1545,15 @@ class AudioRouter:
                                 _stop_mon(wait=False)
                                 mon_retry_after = time.monotonic() + mon_backoff_sec
                                 mon_backoff_sec = min(8.0, mon_backoff_sec * 1.8)
+                                mon_consec_fails += 1
+                                if (
+                                    (
+                                        self._default_speaker_missing_in_pa()
+                                        or mon_consec_fails >= 4
+                                    )
+                                    and (time.monotonic() - last_auto_pa_refresh) >= 15.0
+                                ):
+                                    pending_pa_refresh_idle = True
                             else:
                                 should_reconnect = True
                                 break
@@ -1293,13 +1562,16 @@ class AudioRouter:
                             cur_mon_rev = latest_mon_rev
                             if has_virtual_mic:
                                 _stop_mon(wait=False)
+                                pre_mon_buf.clear()
                                 mon_idx, mon_sr, mon_ch = self._resolve_monitor_device(
                                     exclude_name=primary_dev_name
                                 )
                                 if primary_idx is not None and mon_idx == primary_idx:
                                     mon_idx = None
+                                pending_pa_refresh_idle = self._default_speaker_missing_in_pa()
                                 mon_backoff_sec = 1.5
                                 mon_retry_after = 0.0
+                                mon_consec_fails = 0
                             else:
                                 should_reconnect = True
                                 break
@@ -1309,6 +1581,19 @@ class AudioRouter:
                         want_mon_audio = (mon_on and active_mon) or (mic_preview and active_mic)
                         if not active_mic:
                             idle_blocks += 1
+                            # Refresh PortAudio ONLY during silence (never mid-speech) when a newly
+                            # connected Bluetooth headset is missing from PortAudio's cached device list.
+                            if (
+                                pending_pa_refresh_idle
+                                and idle_blocks >= 10
+                                and (time.monotonic() - last_auto_pa_refresh) >= 15.0
+                            ):
+                                pending_pa_refresh_idle = False
+                                last_auto_pa_refresh = time.monotonic()
+                                with self._lock:
+                                    self._need_pa_refresh = True
+                                should_reconnect = True
+                                break
                             if not (keepalive_on and has_virtual_mic):
                                 if idle_blocks >= 22:  # ~440ms idle
                                     break
@@ -1317,9 +1602,11 @@ class AudioRouter:
 
                         if not want_mon_audio:
                             mon_idle_blocks += 1
-                            # Close headphone monitor lazily after ~1.2s idle so headphones stay free
-                            if mon_queue is not None and mon_idle_blocks >= 60:
+                            # Keep Bluetooth A2DP warm for ~25s so back-to-back Dota 2 phrases
+                            # avoid repeated ~450 ms cold headset wakes & clipped word starts.
+                            if mon_queue is not None and mon_idle_blocks >= 1250:
                                 _stop_mon(wait=False)
+                                pre_mon_buf.clear()
                         else:
                             mon_idle_blocks = 0
 
@@ -1399,20 +1686,44 @@ class AudioRouter:
                             if (
                                 mon_queue is None
                                 and want_mon_audio
+                                and mon_closing_threads
+                                and now_mono >= mon_retry_after
+                            ):
+                                m_res = mon_resampler.process(mon_mix)
+                                if m_res.size > 0:
+                                    pre_mon_buf.append(_to_channels(m_res, mon_ch))
+                            elif (
+                                mon_queue is None
+                                and want_mon_audio
                                 and not mon_closing_threads
                                 and now_mono >= mon_retry_after
                             ):
-                                mon_resampler = _ContinuousResampler(MIXER_SR, mon_sr)
+                                if not pre_mon_buf:
+                                    mon_resampler = _ContinuousResampler(MIXER_SR, mon_sr)
                                 mon_queue, mon_thread, mon_stop_ev, mon_state = _start_mon(
                                     mon_idx, mon_sr, mon_ch
                                 )
                                 mon_started_at = now_mono
+                                while pre_mon_buf:
+                                    buffered_blk = pre_mon_buf.popleft()
+                                    try:
+                                        mon_queue.put_nowait(buffered_blk)
+                                    except queue.Full:
+                                        try:
+                                            mon_queue.get_nowait()
+                                        except queue.Empty:
+                                            pass
+                                        try:
+                                            mon_queue.put_nowait(buffered_blk)
+                                        except queue.Full:
+                                            pass
                             if mon_queue is not None:
                                 if (
                                     (now_mono - mon_started_at) >= 2.0
                                     and not (mon_state is not None and mon_state["failed"])
                                 ):
                                     mon_backoff_sec = 1.5
+                                    mon_consec_fails = 0
                                 m_res = mon_resampler.process(mon_mix)
                                 if m_res.size > 0:
                                     m_out = _to_channels(m_res, mon_ch)
@@ -1427,8 +1738,9 @@ class AudioRouter:
                                             mon_queue.put_nowait(m_out)
                                         except queue.Full:
                                             pass
-                        elif not (mon_on or mic_preview) and mon_queue is not None:
+                        elif not (mon_on or mic_preview) and (mon_queue is not None or pre_mon_buf):
                             _stop_mon(wait=False)
+                            pre_mon_buf.clear()
 
                         p_mix = mic_mix if has_virtual_mic else mon_mix
                         p_res = primary_resampler.process(p_mix)
