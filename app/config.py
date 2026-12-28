@@ -60,6 +60,7 @@ class AppConfig:
     monitor_enabled: bool = True
     monitor_device: str = ""  # Empty = default system output
     monitor_volume: float = 0.85
+    auto_audio_routing: bool = True  # Continuously auto-select virtual mic + active headphones & reclaim Windows default mic
     steam_watcher_enabled: bool = True  # Auto-speak messages typed in Steam Chat
     tilde_overlay_enabled: bool = True  # Open chat overlay on custom hotkey (default ` / ё)
     overlay_hotkey_vk: int = 0xC0  # Win32 VK code for main overlay (default 0xC0 = ` / ё)

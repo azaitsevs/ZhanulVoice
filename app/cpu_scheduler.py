@@ -280,6 +280,7 @@ def _path_stem(filename: str) -> str:
 
 
 _K32_TYPED = None
+_NTDLL_TYPED = None
 
 
 def _get_k32():
@@ -287,8 +288,12 @@ def _get_k32():
     global _K32_TYPED
     if _K32_TYPED is None and os.name == "nt":
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = wt.HANDLE
         k32.GetCurrentThread.argtypes = []
         k32.GetCurrentThread.restype = wt.HANDLE
+        k32.GetThreadId.argtypes = [wt.HANDLE]
+        k32.GetThreadId.restype = wt.DWORD
         k32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
         k32.OpenThread.restype = wt.HANDLE
         k32.CloseHandle.argtypes = [wt.HANDLE]
@@ -307,6 +312,23 @@ def _get_k32():
         k32.Thread32Next.restype = wt.BOOL
         _K32_TYPED = k32
     return _K32_TYPED
+
+
+def _get_ntdll():
+    global _NTDLL_TYPED
+    if _NTDLL_TYPED is None and os.name == "nt":
+        nt = ctypes.WinDLL("ntdll")
+        nt.NtGetNextThread.argtypes = [
+            wt.HANDLE,
+            wt.HANDLE,
+            wt.DWORD,
+            wt.ULONG,
+            wt.ULONG,
+            ctypes.POINTER(wt.HANDLE),
+        ]
+        nt.NtGetNextThread.restype = ctypes.c_long
+        _NTDLL_TYPED = nt
+    return _NTDLL_TYPED
 
 
 def _set_thread_affinity_and_priority(
@@ -347,10 +369,38 @@ def _set_thread_affinity_and_priority(
 
 
 def _list_own_thread_ids(own_pid: int) -> List[int]:
-    """Enumerate all Win32 Thread IDs belonging to the current process."""
+    """Enumerate all Win32 Thread IDs belonging to the current process (0.04ms via NtGetNextThread)."""
     if os.name != "nt":
         return []
     k32 = _get_k32()
+    if own_pid == os.getpid():
+        try:
+            nt = _get_ntdll()
+            cur_proc = k32.GetCurrentProcess()
+            tids_fast: List[int] = []
+            h_prev = wt.HANDLE(0)
+            while True:
+                h_next = wt.HANDLE(0)
+                st = nt.NtGetNextThread(
+                    cur_proc,
+                    h_prev,
+                    _THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    0,
+                    ctypes.byref(h_next),
+                )
+                if h_prev.value:
+                    k32.CloseHandle(h_prev)
+                if st != 0 or not h_next.value:
+                    break
+                tid = int(k32.GetThreadId(h_next))
+                if tid > 0:
+                    tids_fast.append(tid)
+                h_prev = h_next
+            if tids_fast:
+                return tids_fast
+        except Exception:
+            pass
     snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
         return []
@@ -485,7 +535,7 @@ class SmartCpuScheduler:
                 if cur is not None
                 else (0, 0, 0)
             )
-            if not in_inf and cur is not None and cur_key != prev_key:
+            if in_inf and cur is not None and cur_key != prev_key:
                 self._apply_torch_threads(cur.num_threads)
                 self._apply_compute_affinity(cur)
             self._stop_evt.wait(1.5)
@@ -827,13 +877,14 @@ class SmartCpuScheduler:
         eff_mask = alloc.work_pool_mask or alloc.affinity_mask
         eff_prio = alloc.worker_priority
         target = (int(eff_mask), int(eff_prio))
+        with self._lock:
+            protected = set(self._protected_tids)
+            applied = dict(self._applied_thread_state)
         cur_tid = 0
 
         try:
             cur_tid = int(threading.get_native_id())
-            with self._lock:
-                cur_prev = self._applied_thread_state.get(cur_tid)
-            if cur_prev != target:
+            if cur_tid not in protected and applied.get(cur_tid) != target:
                 if _set_thread_affinity_and_priority(
                     cur_tid, eff_mask, eff_prio, skip_high_priority=False
                 ):
@@ -842,9 +893,6 @@ class SmartCpuScheduler:
         except Exception:
             pass
 
-        with self._lock:
-            protected = set(self._protected_tids)
-            applied = dict(self._applied_thread_state)
         tids = _list_own_thread_ids(self._own_pid)
         live_set = set(tids)
         updates: Dict[int, Tuple[int, int]] = {}
@@ -917,8 +965,6 @@ class SmartCpuScheduler:
         finally:
             with self._lock:
                 self._in_inference = max(0, self._in_inference - 1)
-            if self._mode != "off":
-                self._apply_compute_affinity(alloc)
 
     def format_status_summary(self, *, lang: str = "ru") -> str:
         """Compact 1-line human-readable telemetry string for the Voice & Audio UI."""

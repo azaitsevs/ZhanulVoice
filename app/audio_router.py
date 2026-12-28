@@ -362,6 +362,418 @@ def _get_windows_default_speaker_info() -> Tuple[str, str]:
             return "", ""
 
 
+_DEFAULT_GET_SPK_INFO = _get_windows_default_speaker_info
+
+
+def _create_policy_config(comtypes_mod):
+    """Create Windows IPolicyConfig client to restore default capture endpoint cleanly."""
+    from comtypes import COMMETHOD, GUID, HRESULT, IUnknown
+    from ctypes.wintypes import DWORD, LPCWSTR
+
+    class _IPolicyConfig(IUnknown):
+        _iid_ = GUID("{F8679F50-850A-41CF-9C72-430F290290C8}")
+        _methods_ = [
+            COMMETHOD([], HRESULT, "GetMixFormat", (["in"], LPCWSTR, "pwstrDeviceId"), (["out"], ctypes.POINTER(ctypes.c_void_p), "ppFormat")),
+            COMMETHOD([], HRESULT, "GetDeviceFormat", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_int, "bDefault"), (["out"], ctypes.POINTER(ctypes.c_void_p), "ppFormat")),
+            COMMETHOD([], HRESULT, "ResetDeviceFormat", (["in"], LPCWSTR, "pwstrDeviceId")),
+            COMMETHOD([], HRESULT, "SetDeviceFormat", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_void_p, "pEndpointFormat"), (["in"], ctypes.c_void_p, "pMixFormat")),
+            COMMETHOD([], HRESULT, "GetProcessingPeriod", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_int, "bDefault"), (["out"], ctypes.POINTER(ctypes.c_longlong), "pmftDefault"), (["out"], ctypes.POINTER(ctypes.c_longlong), "pmftMinimum")),
+            COMMETHOD([], HRESULT, "SetProcessingPeriod", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.POINTER(ctypes.c_longlong), "pmftPeriod")),
+            COMMETHOD([], HRESULT, "GetShareMode", (["in"], LPCWSTR, "pwstrDeviceId"), (["out"], ctypes.c_void_p, "pMode")),
+            COMMETHOD([], HRESULT, "SetShareMode", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_void_p, "pMode")),
+            COMMETHOD([], HRESULT, "GetPropertyValue", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_void_p, "key"), (["out"], ctypes.c_void_p, "pv")),
+            COMMETHOD([], HRESULT, "SetPropertyValue", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_void_p, "key"), (["in"], ctypes.c_void_p, "pv")),
+            COMMETHOD([], HRESULT, "SetDefaultEndpoint", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], DWORD, "role")),
+            COMMETHOD([], HRESULT, "SetEndpointVisibility", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], ctypes.c_int, "bVisible")),
+        ]
+
+    clsid = GUID("{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}")
+    return comtypes_mod.CoCreateInstance(clsid, _IPolicyConfig, comtypes_mod.CLSCTX_ALL)
+
+
+def ensure_virtual_mic_default_capture() -> Tuple[bool, str]:
+    """Ensure ZhanulMicro/KokoroMicro is Windows Default Capture (Console + Communications).
+
+    Returns (ok, friendly_name). Safely skips Hi-Fi Cable endpoints.
+    """
+    if os.name != "nt":
+        return False, ""
+    with COM_PYCAW_LOCK:
+        try:
+            import comtypes
+            from pycaw.constants import CLSID_MMDeviceEnumerator, DEVICE_STATE, EDataFlow, ERole
+            from pycaw.pycaw import AudioUtilities, IMMDeviceEnumerator
+
+            comtypes.CoInitialize()
+            enum_dev = pc = d_con = d_com = col = d = None
+            try:
+                enum_dev = comtypes.CoCreateInstance(
+                    CLSID_MMDeviceEnumerator,
+                    IMMDeviceEnumerator,
+                    comtypes.CLSCTX_INPROC_SERVER,
+                )
+                vmic_id = ""
+                vmic_name = ""
+                col = AudioUtilities.GetAllDevices(
+                    data_flow=EDataFlow.eCapture.value,
+                    device_state=DEVICE_STATE.ACTIVE.value,
+                )
+                for d in col:
+                    nm = str(getattr(d, "FriendlyName", "") or "")
+                    if _is_virtual_mic_capture_name(nm):
+                        vmic_id = str(getattr(d, "id", "") or "")
+                        vmic_name = nm
+                        break
+                if not vmic_id:
+                    return False, ""
+                con_id = com_id = ""
+                try:
+                    d_con = enum_dev.GetDefaultAudioEndpoint(EDataFlow.eCapture.value, ERole.eConsole.value)
+                    con_id = str(d_con.GetId() or "")
+                except Exception:
+                    pass
+                try:
+                    d_com = enum_dev.GetDefaultAudioEndpoint(EDataFlow.eCapture.value, ERole.eCommunications.value)
+                    com_id = str(d_com.GetId() or "")
+                except Exception:
+                    pass
+                if con_id == vmic_id and com_id == vmic_id:
+                    return True, vmic_name
+                pc = _create_policy_config(comtypes)
+                for role in (0, 1, 2):
+                    pc.SetDefaultEndpoint(vmic_id, role)
+                return True, vmic_name
+            finally:
+                d = col = d_com = d_con = pc = enum_dev = None
+                comtypes.CoUninitialize()
+        except Exception as exc:
+            print(f"[AudioRouter] ensure_virtual_mic_default_capture error: {exc}")
+            return False, ""
+
+
+class _PersistentComAudioWatcher:
+    """Single-thread persistent COM watcher (~0.56ms unity guard + ~1.6ms speaker ID check).
+
+    Avoids calling CoInitialize() + GetAllDevices() every 2s (which burned ~200ms/tick / 10% CPU
+    and contended on COM_PYCAW_LOCK with App Loopback window scanning).
+    """
+
+    def __init__(self) -> None:
+        self._ready: bool = False
+        self._comtypes = None
+        self._enum_dev = None
+        self._EDataFlow = None
+        self._ERole = None
+        self._DEVICE_STATE = None
+        self._IAudioEndpointVolume = None
+        self._IAudioSessionManager2 = None
+        self._IAudioSessionControl2 = None
+        self._ISimpleAudioVolume = None
+        self._AudioUtilities = None
+        self._last_spk_id: str = ""
+        self._last_spk_name: str = ""
+        self._vmic_render_epvs: List[object] = []
+        self._vmic_render_mgrs: List[object] = []
+        self._vmic_cap_epvs: List[object] = []
+        self._vmic_cap_mgrs: List[object] = []
+        self._vmic_cap_id: str = ""
+        self._vmic_cap_name: str = ""
+        self._vmic_cache_valid: bool = False
+        self._policy_config = None
+        self._last_render_topo: Tuple[str, ...] = ()
+        self._last_cap_con_id: str = ""
+        self._last_cap_com_id: str = ""
+        self._last_enforce_err_ts: float = 0.0
+
+    def open(self) -> bool:
+        if os.name != "nt":
+            return False
+        if self._ready:
+            return True
+        try:
+            import comtypes
+            from pycaw.constants import (
+                CLSID_MMDeviceEnumerator,
+                DEVICE_STATE,
+                EDataFlow,
+                ERole,
+            )
+            from pycaw.pycaw import (
+                AudioUtilities,
+                IAudioEndpointVolume,
+                IAudioSessionControl2,
+                IAudioSessionManager2,
+                IMMDeviceEnumerator,
+                ISimpleAudioVolume,
+            )
+
+            comtypes.CoInitialize()
+            self._comtypes = comtypes
+            self._enum_dev = comtypes.CoCreateInstance(
+                CLSID_MMDeviceEnumerator,
+                IMMDeviceEnumerator,
+                comtypes.CLSCTX_INPROC_SERVER,
+            )
+            self._EDataFlow = EDataFlow
+            self._ERole = ERole
+            self._DEVICE_STATE = DEVICE_STATE
+            self._IAudioEndpointVolume = IAudioEndpointVolume
+            self._IAudioSessionManager2 = IAudioSessionManager2
+            self._IAudioSessionControl2 = IAudioSessionControl2
+            self._ISimpleAudioVolume = ISimpleAudioVolume
+            self._AudioUtilities = AudioUtilities
+            try:
+                self._policy_config = _create_policy_config(comtypes)
+            except Exception:
+                self._policy_config = None
+            self._ready = True
+            return True
+        except Exception:
+            self.close()
+            return False
+
+    def invalidate_vmic_cache(self) -> None:
+        self._vmic_render_epvs.clear()
+        self._vmic_render_mgrs.clear()
+        self._vmic_cap_epvs.clear()
+        self._vmic_cap_mgrs.clear()
+        self._vmic_cap_id = ""
+        self._vmic_cap_name = ""
+        self._vmic_cache_valid = False
+
+    def close(self) -> None:
+        self.invalidate_vmic_cache()
+        self._policy_config = None
+        self._enum_dev = None
+        if self._comtypes is not None:
+            try:
+                self._comtypes.CoUninitialize()
+            except Exception:
+                pass
+        self._comtypes = None
+        self._ready = False
+
+    def poll_default_speaker(self) -> Tuple[str, str]:
+        if not self._ready or self._enum_dev is None:
+            return "", ""
+        ep = wrapped = None
+        try:
+            ep = self._enum_dev.GetDefaultAudioEndpoint(
+                self._EDataFlow.eRender.value,
+                self._ERole.eConsole.value,
+            )
+            spk_id = str(ep.GetId() or "")
+            if spk_id and spk_id == self._last_spk_id:
+                return spk_id, self._last_spk_name
+            wrapped = self._AudioUtilities.CreateDevice(ep)
+            spk_name = str(getattr(wrapped, "FriendlyName", "") or "")
+            self._last_spk_id = spk_id
+            self._last_spk_name = spk_name
+            return spk_id, spk_name
+        except Exception:
+            return "", ""
+        finally:
+            wrapped = ep = None
+
+    def refresh_vmic_cache(self) -> None:
+        if not self._ready:
+            return
+        self.invalidate_vmic_cache()
+        comtypes_mod = self._comtypes
+        col = d = raw = epv = mgr = None
+        with COM_PYCAW_LOCK:
+            try:
+                for flow, matcher, epv_list, mgr_list in (
+                    (
+                        self._EDataFlow.eRender.value,
+                        _is_virtual_mic_render_name,
+                        self._vmic_render_epvs,
+                        self._vmic_render_mgrs,
+                    ),
+                    (
+                        self._EDataFlow.eCapture.value,
+                        _is_virtual_mic_capture_name,
+                        self._vmic_cap_epvs,
+                        self._vmic_cap_mgrs,
+                    ),
+                ):
+                    col = self._AudioUtilities.GetAllDevices(
+                        data_flow=flow,
+                        device_state=self._DEVICE_STATE.ACTIVE.value,
+                    )
+                    for d in col:
+                        name = getattr(d, "FriendlyName", "") or ""
+                        if not matcher(name):
+                            continue
+                        if flow == self._EDataFlow.eCapture.value and not self._vmic_cap_id:
+                            self._vmic_cap_id = str(getattr(d, "id", "") or "")
+                            self._vmic_cap_name = str(name)
+                        raw = getattr(d, "_dev", d)
+                        try:
+                            epv = raw.Activate(
+                                self._IAudioEndpointVolume._iid_,
+                                comtypes_mod.CLSCTX_ALL,
+                                None,
+                            ).QueryInterface(self._IAudioEndpointVolume)
+                            epv_list.append(epv)
+                        except Exception:
+                            pass
+                        try:
+                            mgr = raw.Activate(
+                                self._IAudioSessionManager2._iid_,
+                                comtypes_mod.CLSCTX_ALL,
+                                None,
+                            ).QueryInterface(self._IAudioSessionManager2)
+                            mgr_list.append(mgr)
+                        except Exception:
+                            pass
+                        epv = mgr = raw = None
+                    d = col = None
+                self._vmic_cache_valid = True
+            except Exception:
+                self.invalidate_vmic_cache()
+            finally:
+                col = d = raw = epv = mgr = None
+
+    def guard_and_isolate_fast(self, own_pid: int) -> bool:
+        """Check cached virtual-mic endpoints & sessions without COM_PYCAW_LOCK (~0.56ms)."""
+        if not self._ready:
+            return False
+        if not self._vmic_cache_valid:
+            self.refresh_vmic_cache()
+            if not self._vmic_cache_valid:
+                return False
+        fixed = False
+        se = ctl = ctl2 = sav = None
+        try:
+            for epv in (*self._vmic_render_epvs, *self._vmic_cap_epvs):
+                if epv.GetMute():
+                    epv.SetMute(0, None)
+                    fixed = True
+                if epv.GetMasterVolumeLevelScalar() < 0.98:
+                    epv.SetMasterVolumeLevelScalar(1.0, None)
+                    fixed = True
+            for mgr in self._vmic_cap_mgrs:
+                se = mgr.GetSessionEnumerator()
+                for i in range(se.GetCount()):
+                    ctl = se.GetSession(i)
+                    sav = ctl.QueryInterface(self._ISimpleAudioVolume)
+                    if sav.GetMute():
+                        sav.SetMute(0, None)
+                        fixed = True
+                    if sav.GetMasterVolume() < 0.98:
+                        sav.SetMasterVolume(1.0, None)
+                        fixed = True
+                    sav = ctl = None
+                se = None
+            for mgr in self._vmic_render_mgrs:
+                se = mgr.GetSessionEnumerator()
+                for i in range(se.GetCount()):
+                    ctl = se.GetSession(i)
+                    ctl2 = ctl.QueryInterface(self._IAudioSessionControl2)
+                    pid = int(ctl2.GetProcessId() or 0)
+                    sav = ctl.QueryInterface(self._ISimpleAudioVolume)
+                    if pid == own_pid:
+                        if sav.GetMute():
+                            sav.SetMute(0, None)
+                            fixed = True
+                        if sav.GetMasterVolume() < 0.99:
+                            sav.SetMasterVolume(1.0, None)
+                            fixed = True
+                    elif pid != 0 and not sav.GetMute():
+                        sav.SetMute(1, None)
+                        fixed = True
+                    sav = ctl2 = ctl = None
+                se = None
+            return fixed
+        except Exception:
+            self.invalidate_vmic_cache()
+            return False
+        finally:
+            se = ctl = ctl2 = sav = None
+
+    def poll_render_topology_changed(self) -> bool:
+        """Detect connected/disconnected active playback endpoints (<0.4ms, no PropertyStore)."""
+        if not self._ready or self._enum_dev is None:
+            return False
+        col = ep = None
+        try:
+            col = self._enum_dev.EnumAudioEndpoints(
+                self._EDataFlow.eRender.value,
+                self._DEVICE_STATE.ACTIVE.value,
+            )
+            cnt = int(col.GetCount())
+            ids = []
+            for i in range(cnt):
+                ep = col.Item(i)
+                eid = str(ep.GetId() or "")
+                if eid:
+                    ids.append(eid)
+                ep = None
+            cur = tuple(sorted(ids))
+            if not self._last_render_topo:
+                self._last_render_topo = cur
+                return False
+            if cur != self._last_render_topo:
+                self._last_render_topo = cur
+                return True
+            return False
+        except Exception:
+            return False
+        finally:
+            ep = col = None
+
+    def poll_and_enforce_default_capture(self, enforce: bool = True) -> bool:
+        """Detect default capture hijack and restore ZhanulMicro/KokoroMicro via IPolicyConfig."""
+        if not self._ready or self._enum_dev is None:
+            return False
+        d_con = d_com = None
+        try:
+            con_id = com_id = ""
+            try:
+                d_con = self._enum_dev.GetDefaultAudioEndpoint(
+                    self._EDataFlow.eCapture.value, self._ERole.eConsole.value
+                )
+                con_id = str(d_con.GetId() or "")
+            except Exception:
+                pass
+            try:
+                d_com = self._enum_dev.GetDefaultAudioEndpoint(
+                    self._EDataFlow.eCapture.value, self._ERole.eCommunications.value
+                )
+                com_id = str(d_com.GetId() or "")
+            except Exception:
+                pass
+            changed = (
+                bool(self._last_cap_con_id or self._last_cap_com_id)
+                and (con_id != self._last_cap_con_id or com_id != self._last_cap_com_id)
+            )
+            self._last_cap_con_id = con_id
+            self._last_cap_com_id = com_id
+            if (
+                enforce
+                and self._vmic_cap_id
+                and (con_id != self._vmic_cap_id or com_id != self._vmic_cap_id)
+                and (time.monotonic() - self._last_enforce_err_ts) >= 30.0
+            ):
+                try:
+                    if self._policy_config is None:
+                        self._policy_config = _create_policy_config(self._comtypes)
+                    for role in (0, 1, 2):
+                        self._policy_config.SetDefaultEndpoint(self._vmic_cap_id, role)
+                    self._last_cap_con_id = self._vmic_cap_id
+                    self._last_cap_com_id = self._vmic_cap_id
+                    return True
+                except Exception as exc:
+                    self._last_enforce_err_ts = time.monotonic()
+                    print(f"[AudioRouter] Auto-restore default capture failed: {exc}")
+            return changed
+        except Exception:
+            return False
+        finally:
+            d_com = d_con = None
+
+
 def get_windows_default_capture_names() -> Tuple[str, str]:
     """Read current Windows default capture endpoint names (console, communications)."""
     with COM_PYCAW_LOCK:
@@ -870,6 +1282,11 @@ class AudioRouter:
         self._monitor_enabled: bool = True
         self._monitor_device_name: str = ""
         self._monitor_volume: float = 0.85
+        self._auto_audio_routing: bool = True
+        self._auto_pa_refresh_pending: bool = False
+        self._on_devices_changed: Optional[Callable[[], None]] = None
+        self._active_mic_out_name: str = ""
+        self._active_mon_out_name: str = ""
 
         self._mixer_thread: Optional[threading.Thread] = None
         self._mixer_running: bool = False
@@ -878,11 +1295,27 @@ class AudioRouter:
         self._mon_device_rev: int = 0
         self._default_spk_id: str = ""
         self._default_spk_name: str = ""
+        self._mon_prewarm_until: float = 0.0
         self._spk_watch_stop = threading.Event()
         self._spk_watch_thread: Optional[threading.Thread] = None
         self._need_pa_refresh: bool = False
         self._pa_refresh_cbs: List[Callable[[], None]] = []
         self._shutdown: bool = False
+
+    def prewarm_monitor(self, hold_sec: float = 8.0) -> None:
+        """Silently wake Bluetooth monitor headphones before speech arrives."""
+        until = time.monotonic() + max(1.0, float(hold_sec))
+        with self._lock:
+            if until > self._mon_prewarm_until:
+                self._mon_prewarm_until = until
+
+    def set_devices_changed_callback(self, cb: Optional[Callable[[], None]]) -> None:
+        with self._lock:
+            self._on_devices_changed = cb
+
+    def get_active_auto_devices(self) -> Tuple[str, str]:
+        with self._lock:
+            return self._active_mic_out_name, self._active_mon_out_name
 
     def start_keepalive(self) -> None:
         """Keep ZhanulMicro Input permanently open & clocked so Discord never loses mic clock (Error 3002)."""
@@ -924,8 +1357,15 @@ class AudioRouter:
         sfx_volume: float = 1.0,
         loopback_volume: float = 1.0,
         loopback_ducking: bool = True,
+        auto_audio_routing: Optional[bool] = None,
     ) -> None:
         with self._lock:
+            if auto_audio_routing is not None:
+                auto_on = bool(auto_audio_routing)
+                self._auto_audio_routing = auto_on
+                if auto_on:
+                    mic_device_name = ""
+                    monitor_device_name = ""
             if mic_device_name != self._mic_device_name:
                 self._mic_device_rev += 1
             if monitor_device_name != self._monitor_device_name:
@@ -1302,31 +1742,83 @@ class AudioRouter:
         except Exception:
             pass
         _set_current_thread_priority(_THREAD_PRIORITY_LOWEST)
+        own_pid = os.getpid()
+        watcher = _PersistentComAudioWatcher()
+        watcher_ok = watcher.open()
         tick = 0
-        while not self._spk_watch_stop.is_set() and not self._shutdown:
+
+        def _notify_ui() -> None:
             with self._lock:
-                should_poll = (
-                    self._monitor_enabled or self._mic_preview
-                ) and not self._monitor_device_name
-                mixer_active = self._mixer_running
-            if should_poll:
-                spk_id, spk_name = _get_windows_default_speaker_info()
-                if spk_id:
-                    with self._lock:
-                        if not self._default_spk_id:
-                            self._default_spk_id = spk_id
-                            self._default_spk_name = spk_name
-                        elif spk_id != self._default_spk_id:
-                            self._default_spk_id = spk_id
-                            self._default_spk_name = spk_name
-                            self._mon_device_rev += 1
-            tick += 1
-            if mixer_active:
-                if tick % 15 == 0:
-                    isolate_kokoromicro_sessions()
-                else:
-                    _guard_virtual_mic_unity_volume()
-            self._spk_watch_stop.wait(2.0)
+                cb = self._on_devices_changed
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        try:
+            while not self._spk_watch_stop.is_set() and not self._shutdown:
+                with self._lock:
+                    auto_route = self._auto_audio_routing
+                    should_poll = (not self._monitor_device_name) and (
+                        auto_route or self._monitor_enabled or self._mic_preview
+                    )
+                    mixer_active = self._mixer_running
+                is_real_win = (
+                    _get_windows_default_speaker_info is _DEFAULT_GET_SPK_INFO
+                ) and watcher_ok
+                spk_changed = False
+                topo_changed = False
+                if should_poll:
+                    if not is_real_win:
+                        spk_id, spk_name = _get_windows_default_speaker_info()
+                    else:
+                        spk_id, spk_name = watcher.poll_default_speaker()
+                    if spk_id:
+                        with self._lock:
+                            if not self._default_spk_id:
+                                self._default_spk_id = spk_id
+                                self._default_spk_name = spk_name
+                            elif spk_id != self._default_spk_id:
+                                self._default_spk_id = spk_id
+                                self._default_spk_name = spk_name
+                                self._mon_device_rev += 1
+                                spk_changed = True
+                if is_real_win and auto_route:
+                    topo_changed = watcher.poll_render_topology_changed()
+                if spk_changed or topo_changed:
+                    if is_real_win:
+                        watcher.invalidate_vmic_cache()
+                        watcher.refresh_vmic_cache()
+                        isolate_kokoromicro_sessions()
+                        if topo_changed:
+                            with self._lock:
+                                self._mon_device_rev += 1
+                                self._auto_pa_refresh_pending = True
+                        elif self._default_speaker_missing_in_pa():
+                            with self._lock:
+                                self._auto_pa_refresh_pending = True
+                        _notify_ui()
+                    elif spk_changed:
+                        watcher.invalidate_vmic_cache()
+                        isolate_kokoromicro_sessions()
+                if mixer_active:
+                    if watcher_ok:
+                        if tick % 40 == 0:  # refresh cached COM endpoints every ~80s
+                            watcher.refresh_vmic_cache()
+                        watcher.guard_and_isolate_fast(own_pid)
+                        if is_real_win and auto_route:
+                            if watcher.poll_and_enforce_default_capture(enforce=True):
+                                _notify_ui()
+                    else:
+                        if tick % 10 == 0:
+                            isolate_kokoromicro_sessions()
+                        else:
+                            _guard_virtual_mic_unity_volume()
+                tick += 1
+                self._spk_watch_stop.wait(2.0)
+        finally:
+            watcher.close()
 
     def _ensure_mixer_started(self) -> None:
         with self._lock:
@@ -1353,6 +1845,8 @@ class AudioRouter:
             mon_name = self._monitor_device_name
             def_spk_name = self._default_spk_name
         if not mon_enabled:
+            with self._lock:
+                self._active_mon_out_name = ""
             return None, MIXER_SR, 2
 
         excl = exclude_name.strip().lower()
@@ -1364,7 +1858,7 @@ class AudioRouter:
         if mon_dev is not None and _is_excluded(mon_dev.name):
             mon_dev = None
 
-        if mon_dev is None and not mon_name and def_spk_name:
+        if mon_dev is None and def_spk_name:
             cand = find_device_by_name(def_spk_name, devs)
             if cand is not None and not _is_excluded(cand.name):
                 mon_dev = cand
@@ -1372,6 +1866,7 @@ class AudioRouter:
         mon_idx: Optional[int] = None
         mon_sr = MIXER_SR
         mon_ch = 2
+        resolved_name = ""
         if mon_dev is None:
             try:
                 def_idx = sd.default.device[1]
@@ -1385,14 +1880,24 @@ class AudioRouter:
                         mon_idx = int(def_idx)
                         mon_sr = int(def_info["default_samplerate"]) or MIXER_SR
                         mon_ch = min(2, max(1, int(def_info["max_output_channels"])))
+                        resolved_name = def_name
             except Exception:
                 mon_dev = None
+
+        if mon_dev is None and mon_idx is None:
+            for d in devs:
+                if not _is_excluded(d.name) and not _is_virtual_mic_render_name(d.name):
+                    mon_dev = d
+                    break
 
         if mon_dev is not None and not _is_excluded(mon_dev.name):
             mon_idx = mon_dev.index
             mon_sr = int(mon_dev.default_samplerate) or MIXER_SR
             mon_ch = min(2, max(1, mon_dev.max_output_channels))
+            resolved_name = mon_dev.name
 
+        with self._lock:
+            self._active_mon_out_name = resolved_name
         return mon_idx, mon_sr, mon_ch
 
     def _default_speaker_missing_in_pa(
@@ -1415,7 +1920,7 @@ class AudioRouter:
         with self._lock:
             mic_name = self._mic_device_name
 
-        mic_dev = find_device_by_name(mic_name, outputs)
+        mic_dev = find_device_by_name(mic_name, outputs) if mic_name else None
         if mic_dev is None:
             _, detected, _ = detect_virtual_mic_status()
             mic_dev = detected
@@ -1437,6 +1942,10 @@ class AudioRouter:
         )
         if mic_idx is not None and mon_idx == mic_idx:
             mon_idx = None
+            with self._lock:
+                self._active_mon_out_name = ""
+        with self._lock:
+            self._active_mic_out_name = mic_dev.name if mic_dev is not None else ""
 
         return mic_idx, mic_ch, mon_idx, mon_sr, mon_ch
 
@@ -1590,7 +2099,7 @@ class AudioRouter:
                 def _start_mon(m_idx: int, m_sr: int, m_ch: int):
                     q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=40)
                     stop_ev = threading.Event()
-                    state: dict[str, bool] = {"failed": False}
+                    state: dict[str, bool] = {"failed": False, "open_failed": False}
 
                     def _mon_writer() -> None:
                         try:
@@ -1602,6 +2111,7 @@ class AudioRouter:
                         if mon_mmcss is None:
                             _set_current_thread_priority(_THREAD_PRIORITY_HIGHEST)
                         stream = None
+                        opened = False
                         need_fade_in = False
                         fade_len = max(64, int(round(m_sr * 0.010)))
 
@@ -1638,6 +2148,7 @@ class AudioRouter:
                                 m_idx, m_sr, m_ch, latency=0.10, blocksize=mon_blk
                             )
                             stream.start()
+                            opened = True
                             if not _trim_backlog(allow_speech_drop=False):
                                 return
                             while not stop_ev.is_set():
@@ -1658,6 +2169,8 @@ class AudioRouter:
                                 stream.write(blk)
                         except Exception as exc:
                             state["failed"] = True
+                            if not opened:
+                                state["open_failed"] = True
                             print(f"[AudioRouter] Monitor stream error: {exc}")
                         finally:
                             if stream is not None:
@@ -1719,12 +2232,22 @@ class AudioRouter:
                     if do_pa_refresh:
                         refresh_audio_devices()
                         do_pa_refresh = False
+                        mon_backoff_sec = 0.8
+                        mon_retry_after = 0.0
+                        mon_consec_fails = 0
                         for cb in pa_cbs:
                             try:
                                 cb()
                             except Exception:
                                 pass
                         pa_cbs.clear()
+                        with self._lock:
+                            dev_cb = self._on_devices_changed
+                        if dev_cb is not None:
+                            try:
+                                dev_cb()
+                            except Exception:
+                                pass
                     mic_idx, mic_ch, mon_idx, mon_sr, mon_ch = self._resolve_devices()
 
                     # Open primary pacing stream (KokoroMicro Input, or fallback to monitor if no virtual mic)
@@ -1808,6 +2331,10 @@ class AudioRouter:
                             mic_preview = self._mic_preview
                             meter_enabled = self._meter_enabled
                             keepalive_on = self._keepalive
+                            mon_prewarm_until = self._mon_prewarm_until
+                            if self._auto_pa_refresh_pending:
+                                self._auto_pa_refresh_pending = False
+                                pending_pa_refresh_idle = True
                             if self._mic_device_rev != cur_mic_rev:
                                 should_reconnect = True
                                 break
@@ -1817,16 +2344,20 @@ class AudioRouter:
                         # Isolate monitor failures and default-speaker changes from mic_stream
                         if mon_state is not None and mon_state["failed"]:
                             if has_virtual_mic:
+                                open_failed = bool(mon_state.get("open_failed"))
                                 _stop_mon(wait=False)
-                                mon_retry_after = time.monotonic() + mon_backoff_sec
+                                mon_retry_after = time.monotonic() + (
+                                    min(mon_backoff_sec, 0.8) if open_failed else mon_backoff_sec
+                                )
                                 mon_backoff_sec = min(8.0, mon_backoff_sec * 1.8)
                                 mon_consec_fails += 1
                                 if (
                                     (
-                                        self._default_speaker_missing_in_pa()
+                                        open_failed
+                                        or self._default_speaker_missing_in_pa()
                                         or mon_consec_fails >= 4
                                     )
-                                    and (time.monotonic() - last_auto_pa_refresh) >= 15.0
+                                    and (time.monotonic() - last_auto_pa_refresh) >= 2.5
                                 ):
                                     pending_pa_refresh_idle = True
                             else:
@@ -1858,6 +2389,7 @@ class AudioRouter:
                         active_mon = has_v or has_b or has_s
                         active_mic = active_mon or has_l
                         want_mon_audio = (mon_on and active_mon) or (mic_preview and active_mic)
+                        mon_prewarm = mon_on and (time.monotonic() < mon_prewarm_until)
                         if not active_mic:
                             idle_blocks += 1
                             # Refresh PortAudio ONLY during silence (never mid-speech) when a newly
@@ -1865,7 +2397,7 @@ class AudioRouter:
                             if (
                                 pending_pa_refresh_idle
                                 and idle_blocks >= 10
-                                and (time.monotonic() - last_auto_pa_refresh) >= 15.0
+                                and (time.monotonic() - last_auto_pa_refresh) >= 2.5
                             ):
                                 pending_pa_refresh_idle = False
                                 last_auto_pa_refresh = time.monotonic()
@@ -1879,7 +2411,7 @@ class AudioRouter:
                         else:
                             idle_blocks = 0
 
-                        if not want_mon_audio:
+                        if not (want_mon_audio or mon_prewarm):
                             mon_idle_blocks += 1
                             # Keep Bluetooth A2DP warm for ~25s so back-to-back Dota 2 phrases
                             # avoid repeated ~450 ms cold headset wakes & clipped word starts.
@@ -1982,7 +2514,7 @@ class AudioRouter:
                         else:
                             mon_mix = zero_block
 
-                        if mon_idx is not None and (mon_on or mic_preview) and (want_mon_audio or mon_queue is not None):
+                        if mon_idx is not None and (mon_on or mic_preview) and (want_mon_audio or mon_prewarm or mon_queue is not None):
                             now_mono = time.monotonic()
                             if (
                                 mon_queue is None
@@ -1995,7 +2527,7 @@ class AudioRouter:
                                     pre_mon_buf.append(_to_channels(m_res, mon_ch))
                             elif (
                                 mon_queue is None
-                                and want_mon_audio
+                                and (want_mon_audio or mon_prewarm)
                                 and not mon_closing_threads
                                 and now_mono >= mon_retry_after
                             ):

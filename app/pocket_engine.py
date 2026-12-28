@@ -979,3 +979,48 @@ class PocketRuEngine:
                 self._phrase_cache.move_to_end(phrase_key)
                 while len(self._phrase_cache) > self._phrase_cache_max:
                     self._phrase_cache.popitem(last=False)
+
+    def touch_working_set(self) -> int:
+        """Lightly touch 1 element per 4KB page of CPU weights to prevent post-idle page-fault lag."""
+        if not self._ready or self._model is None or self.active_provider != "CPU":
+            return 0
+        if not self._lock.acquire(blocking=False):
+            return 0
+        tensors = []
+        try:
+            if not self._ready or self._model is None or self.active_provider != "CPU":
+                return 0
+            for t in self._model.parameters():
+                if t.device.type == "cpu" and t.numel() >= 1024:
+                    tensors.append(t)
+            for t in self._model.buffers():
+                if t.device.type == "cpu" and t.numel() >= 1024:
+                    tensors.append(t)
+            runner = self._fast_runner
+            if runner is not None:
+                for attr in ("_rot_flow", "_rot_mimi"):
+                    rt = getattr(runner, attr, None)
+                    if rt is not None and getattr(rt, "device", None) is not None and rt.device.type == "cpu" and rt.numel() >= 1024:
+                        tensors.append(rt)
+        except Exception:
+            return 0
+        finally:
+            self._lock.release()
+
+        if not tensors:
+            return 0
+        import torch
+
+        touched = 0
+        with torch.no_grad():
+            for t in tensors:
+                if not self._ready:
+                    break
+                try:
+                    stride = max(1, 4096 // max(1, int(t.element_size())))
+                    view = t.detach().reshape(-1)[::stride]
+                    float(view.sum())
+                    touched += int(view.numel())
+                except Exception:
+                    continue
+        return touched

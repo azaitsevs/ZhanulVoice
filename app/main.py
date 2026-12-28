@@ -77,6 +77,7 @@ from app.app_loopback import get_root_pid_for_hwnd, list_capturable_windows
 from app.audio_router import (
     AudioRouter,
     detect_virtual_mic_status,
+    ensure_virtual_mic_default_capture,
     get_windows_default_capture_names,
     list_output_devices,
 )
@@ -1198,6 +1199,9 @@ class KokoroMainWindow(QMainWindow):
         self._last_lb_running: Optional[bool] = None
         self._lb_started_at: float = 0.0
         self._lb_last_audio_at: float = 0.0
+        self._last_synth_ts: float = time.monotonic()
+        self._ws_touch_lock = threading.Lock()
+        self._steam_buf_was_empty: bool = True
         if tokens is None:
             self._theme_tokens: ThemeTokens = resolve_theme_tokens(
                 self.config.theme_id,
@@ -1235,6 +1239,11 @@ class KokoroMainWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(400)
         self._save_timer.timeout.connect(self.config.save)
+
+        self._audio_ui_refresh_timer = QTimer(self)
+        self._audio_ui_refresh_timer.setSingleShot(True)
+        self._audio_ui_refresh_timer.setInterval(250)
+        self._audio_ui_refresh_timer.timeout.connect(self._refresh_audio_ui)
 
         self._icons = {
             "active": make_qicon("active"),
@@ -1344,6 +1353,16 @@ class KokoroMainWindow(QMainWindow):
         self._eq_timer.setInterval(33)
         self._eq_timer.timeout.connect(self._on_eq_tick)
         self._sync_active_timers()
+
+        # Gentle 45s keeper prevents Windows from trimming idle PocketTTS pages when RAM is plentiful
+        self._ws_keep_timer = QTimer(self)
+        self._ws_keep_timer.setInterval(45000)
+        self._ws_keep_timer.timeout.connect(
+            lambda: self._prewarm_after_idle(
+                min_idle_sec=30.0, warm_monitor=False, check_free_ram=True
+            )
+        )
+        self._ws_keep_timer.start()
 
     # =========================================================================
     # UI Construction (Clean Voice-Cockpit Hierarchy on Shared Theme Tokens)
@@ -2299,66 +2318,78 @@ class KokoroMainWindow(QMainWindow):
         ag.setVerticalSpacing(10)
         ag.setColumnStretch(1, 1)
 
+        self.chk_auto_audio = QCheckBox(tr("chk_auto_audio"))
+        self.chk_auto_audio.setChecked(bool(self.config.auto_audio_routing))
+        self.chk_auto_audio.setToolTip(tr("tip_auto_audio"))
+        self.chk_auto_audio.toggled.connect(self._on_auto_audio_toggled)
+        ag.addWidget(self.chk_auto_audio, 0, 0, 1, 3)
+
+        self.auto_audio_status_label = QLabel("")
+        self.auto_audio_status_label.setObjectName("mutedLabel")
+        self.auto_audio_status_label.setWordWrap(True)
+        self.auto_audio_status_label.setVisible(bool(self.config.auto_audio_routing))
+        ag.addWidget(self.auto_audio_status_label, 1, 0, 1, 3)
+
         lbl_mic = QLabel(tr("lbl_mic_out"))
         lbl_mic.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_mic, "lbl_mic_out"))
-        ag.addWidget(lbl_mic, 0, 0)
+        ag.addWidget(lbl_mic, 2, 0)
         self.mic_device_combo = QComboBox()
         self.mic_device_combo.setMinimumHeight(34)
         self.mic_device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.mic_device_combo.setMinimumContentsLength(12)
         self.mic_device_combo.currentIndexChanged.connect(self._on_settings_changed)
         lbl_mic.setBuddy(self.mic_device_combo)
-        ag.addWidget(self.mic_device_combo, 0, 1, 1, 2)
+        ag.addWidget(self.mic_device_combo, 2, 1, 1, 2)
 
         lbl_mvol = QLabel(tr("lbl_mic_vol"))
         lbl_mvol.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_mvol, "lbl_mic_vol"))
-        ag.addWidget(lbl_mvol, 1, 0)
+        ag.addWidget(lbl_mvol, 3, 0)
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(20, 300)
         self.vol_slider.setValue(int(round(self.config.volume * 100)))
         self.vol_slider.valueChanged.connect(self._on_settings_changed)
         lbl_mvol.setBuddy(self.vol_slider)
-        ag.addWidget(self.vol_slider, 1, 1)
+        ag.addWidget(self.vol_slider, 3, 1)
         self.vol_val_label = QLabel(f"{int(self.config.volume * 100)}%")
         self.vol_val_label.setObjectName("valueLabel")
         self.vol_val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.vol_val_label.setMinimumWidth(52)
-        ag.addWidget(self.vol_val_label, 1, 2)
+        ag.addWidget(self.vol_val_label, 3, 2)
 
         self.chk_monitor = QCheckBox(tr("chk_monitor"))
         self.chk_monitor.setChecked(self.config.monitor_enabled)
         self.chk_monitor.toggled.connect(self._on_settings_changed)
-        ag.addWidget(self.chk_monitor, 2, 0, 1, 3)
+        ag.addWidget(self.chk_monitor, 4, 0, 1, 3)
 
         lbl_monv = QLabel(tr("lbl_mon_vol"))
         lbl_monv.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_monv, "lbl_mon_vol"))
-        ag.addWidget(lbl_monv, 3, 0)
+        ag.addWidget(lbl_monv, 5, 0)
         self.mon_vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.mon_vol_slider.setRange(10, 300)
         self.mon_vol_slider.setValue(int(round(self.config.monitor_volume * 100)))
         self.mon_vol_slider.valueChanged.connect(self._on_settings_changed)
         lbl_monv.setBuddy(self.mon_vol_slider)
-        ag.addWidget(self.mon_vol_slider, 3, 1)
+        ag.addWidget(self.mon_vol_slider, 5, 1)
         self.mon_vol_val_label = QLabel(f"{int(self.config.monitor_volume * 100)}%")
         self.mon_vol_val_label.setObjectName("valueLabel")
         self.mon_vol_val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.mon_vol_val_label.setMinimumWidth(52)
-        ag.addWidget(self.mon_vol_val_label, 3, 2)
+        ag.addWidget(self.mon_vol_val_label, 5, 2)
 
         lbl_hp = QLabel(tr("lbl_headphones"))
         lbl_hp.setObjectName("fieldLabel")
         self._tr_field_labels.append((lbl_hp, "lbl_headphones"))
-        ag.addWidget(lbl_hp, 4, 0)
+        ag.addWidget(lbl_hp, 6, 0)
         self.monitor_device_combo = QComboBox()
         self.monitor_device_combo.setMinimumHeight(34)
         self.monitor_device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.monitor_device_combo.setMinimumContentsLength(12)
         self.monitor_device_combo.currentIndexChanged.connect(self._on_settings_changed)
         lbl_hp.setBuddy(self.monitor_device_combo)
-        ag.addWidget(self.monitor_device_combo, 4, 1, 1, 2)
+        ag.addWidget(self.monitor_device_combo, 6, 1, 1, 2)
 
         audio_outer.addLayout(ag)
         outer.addWidget(self.audio_card)
@@ -3001,6 +3032,10 @@ class KokoroMainWindow(QMainWindow):
             if hasattr(self, "btn_reset_fx"):
                 self.btn_reset_fx.setText(tr("btn_reset"))
             _set_card(self.audio_card, "card_audio_dev")
+            if hasattr(self, "chk_auto_audio"):
+                self.chk_auto_audio.setText(tr("chk_auto_audio"))
+                self.chk_auto_audio.setToolTip(tr("tip_auto_audio"))
+                self._update_auto_audio_status_label()
             self.chk_monitor.setText(tr("chk_monitor"))
 
             # Beat & Window tab
@@ -3578,10 +3613,13 @@ class KokoroMainWindow(QMainWindow):
         self.signals.sfx_preloaded.connect(self._on_sfx_preloaded)
         self.signals.loopback_error.connect(self._on_loopback_error)
         self.signals.model_download_done.connect(self._on_model_download_done)
-        self.signals.audio_devices_refreshed.connect(self._refresh_audio_ui)
+        self.signals.audio_devices_refreshed.connect(self._audio_ui_refresh_timer.start)
         self.signals.win_capture_ready.connect(self._on_win_capture_ready)
         self.signals.loopback_windows_ready.connect(self._apply_loopback_windows)
         self.signals.bg_audio_loaded.connect(self._on_bg_audio_loaded)
+        self.router.set_devices_changed_callback(
+            lambda: self.signals.audio_devices_refreshed.emit()
+        )
 
     @Slot(bool)
     def _on_overlay_capture_changed(self, active: bool) -> None:
@@ -3825,6 +3863,7 @@ class KokoroMainWindow(QMainWindow):
 
     @Slot(int)
     def _on_overlay_opened_over_hwnd(self, hwnd: int) -> None:
+        self._prewarm_after_idle(min_idle_sec=15.0, warm_monitor=True)
         if not self.router.loopback_running:
             self._refresh_loopback_windows(prefer_hwnd=hwnd)
         self._sync_loopback_ui(force=True)
@@ -4288,6 +4327,48 @@ class KokoroMainWindow(QMainWindow):
     def _on_win_capture_ready(self, console_cap: str, comm_cap: str) -> None:
         self._cached_win_capture = (console_cap, comm_cap)
         self._update_mic_banner_status()
+        self._update_auto_audio_status_label()
+
+    def _update_auto_audio_status_label(self) -> None:
+        if not hasattr(self, "auto_audio_status_label"):
+            return
+        on = bool(self.config.auto_audio_routing)
+        self.auto_audio_status_label.setVisible(on)
+        if not on:
+            return
+        active_mic, active_hp = self.router.get_active_auto_devices()
+        _ok, play_dev, _cap_name = self._cached_vmic_status
+        mic_lbl = active_mic or (play_dev.name if play_dev else tr("mic_dev_auto"))
+        hp_lbl = active_hp or getattr(self.router, "_default_spk_name", "") or tr("mon_dev_default")
+        self.auto_audio_status_label.setText(tr("auto_audio_live", mic=mic_lbl, hp=hp_lbl))
+
+    @Slot(bool)
+    def _on_auto_audio_toggled(self, checked: bool) -> None:
+        on = bool(checked)
+        self.config.auto_audio_routing = on
+        if on:
+            self.config.mic_device = ""
+            self.config.monitor_device = ""
+            if hasattr(self, "mic_device_combo"):
+                self.mic_device_combo.blockSignals(True)
+                self.mic_device_combo.setCurrentIndex(0)
+                self.mic_device_combo.blockSignals(False)
+            if hasattr(self, "monitor_device_combo"):
+                self.monitor_device_combo.blockSignals(True)
+                self.monitor_device_combo.setCurrentIndex(0)
+                self.monitor_device_combo.blockSignals(False)
+            threading.Thread(
+                target=lambda: (
+                    ensure_virtual_mic_default_capture(),
+                    self.signals.audio_devices_refreshed.emit(),
+                ),
+                name="AutoAudioEnforce",
+                daemon=True,
+            ).start()
+        self._sync_router_settings()
+        self._update_mic_banner_status()
+        self._update_auto_audio_status_label()
+        self._save_timer.start()
 
     def _update_mic_banner_status(self) -> None:
         if not hasattr(self, "mic_banner"):
@@ -4347,7 +4428,7 @@ class KokoroMainWindow(QMainWindow):
                 self.mic_status_label.setText(msg)
                 self.mic_status_label.setToolTip(msg)
                 self._mic_fix_mode = "win_sound"
-                self.btn_fix_mic_route.setText(tr("btn_open_win_sound"))
+                self.btn_fix_mic_route.setText(tr("btn_fix_mic_win_auto"))
                 self.btn_fix_mic_route.setVisible(True)
             else:
                 self.mic_banner.setObjectName("micBarOk")
@@ -4383,10 +4464,17 @@ class KokoroMainWindow(QMainWindow):
         if self._mic_fix_mode == "reset_auto":
             self.mic_device_combo.setCurrentIndex(0)
         elif self._mic_fix_mode == "win_sound":
-            try:
-                subprocess.Popen(["control.exe", "mmsys.cpl,,1"])
-            except Exception as exc:
-                QMessageBox.warning(self, tr("status_error_prefix"), f"{exc}")
+            def _fix() -> None:
+                ok, _ = ensure_virtual_mic_default_capture()
+                if ok:
+                    self.signals.audio_devices_refreshed.emit()
+                else:
+                    try:
+                        subprocess.Popen(["control.exe", "mmsys.cpl,,1"])
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_fix, name="FixWinMicRoute", daemon=True).start()
 
     def _refresh_audio_ui(self) -> None:
         outputs = list_output_devices()
@@ -4425,6 +4513,7 @@ class KokoroMainWindow(QMainWindow):
         self.mic_device_combo.blockSignals(False)
         self.monitor_device_combo.blockSignals(False)
         self._update_mic_banner_status()
+        self._update_auto_audio_status_label()
 
     @Slot()
     def _on_refresh_audio_clicked(self) -> None:
@@ -5158,6 +5247,7 @@ class KokoroMainWindow(QMainWindow):
             sfx_volume=self.config.soundboard_volume,
             loopback_volume=self.config.loopback_volume,
             loopback_ducking=self.config.loopback_ducking,
+            auto_audio_routing=self.config.auto_audio_routing,
         )
 
     @Slot()
@@ -5173,6 +5263,16 @@ class KokoroMainWindow(QMainWindow):
         self.config.monitor_enabled = self.chk_monitor.isChecked()
         self.config.monitor_volume = self.mon_vol_slider.value() / 100.0
         self.config.monitor_device = str(self.monitor_device_combo.currentData() or "")
+        if (
+            (self.config.mic_device or self.config.monitor_device)
+            and hasattr(self, "chk_auto_audio")
+            and self.chk_auto_audio.isChecked()
+        ):
+            self.config.auto_audio_routing = False
+            self.chk_auto_audio.blockSignals(True)
+            self.chk_auto_audio.setChecked(False)
+            self.chk_auto_audio.blockSignals(False)
+            self._update_auto_audio_status_label()
         self.config.steam_watcher_enabled = self.chk_steam.isChecked()
         self.config.tilde_overlay_enabled = self.chk_tilde.isChecked()
         self.config.interrupt_previous = self.chk_interrupt.isChecked()
@@ -5398,13 +5498,62 @@ class KokoroMainWindow(QMainWindow):
         # Never show or include Steam window titles / other tabs (+ další konverzace)
         self.enqueue_speech(text, source="Steam")
 
+    def _prewarm_after_idle(
+        self,
+        *,
+        min_idle_sec: float = 15.0,
+        warm_monitor: bool = False,
+        check_free_ram: bool = False,
+    ) -> None:
+        """Silently warm Bluetooth monitor & keep PocketTTS weight pages resident after idle."""
+        if self._shutdown:
+            return
+        if warm_monitor and self.config.monitor_enabled:
+            self.router.prewarm_monitor(8.0)
+        if (
+            (time.monotonic() - self._last_synth_ts) < min_idle_sec
+            or self._is_speaking
+            or self._is_playing
+        ):
+            return
+        if self._active_engine() is not self.pocket_engine or not self.pocket_engine.is_ready:
+            return
+        if not self._ws_touch_lock.acquire(blocking=False):
+            return
+
+        def _warm() -> None:
+            try:
+                try:
+                    self.cpu_scheduler.pin_current_thread(
+                        self.cpu_scheduler._full_mask, priority=-2
+                    )
+                except Exception:
+                    pass
+                if check_free_ram:
+                    import psutil
+
+                    vm = psutil.virtual_memory()
+                    if vm.available < 4 * 1024**3 or vm.percent >= 75.0:
+                        return
+                self.pocket_engine.touch_working_set()
+            except Exception:
+                pass
+            finally:
+                self._ws_touch_lock.release()
+
+        threading.Thread(target=_warm, name="PocketWorkingSetWarm", daemon=True).start()
+
     @Slot(str, str)
     def _on_steam_buffer(self, buf: str, title: str) -> None:
         if buf:
+            if self._steam_buf_was_empty:
+                self._steam_buf_was_empty = False
+                self._prewarm_after_idle(min_idle_sec=15.0, warm_monitor=True)
             preview = buf if len(buf) <= 48 else "…" + buf[-45:]
             self.steam_live_label.setText(tr("steam_typing", text=preview))
             self.steam_live_label.setStyleSheet(status_text_style("ok"))
         else:
+            self._steam_buf_was_empty = True
             self.steam_live_label.setText(
                 tr("steam_off") if not self.config.steam_watcher_enabled else tr("steam_waiting")
             )
@@ -5680,6 +5829,7 @@ class KokoroMainWindow(QMainWindow):
                 if not self._is_playing and self._speech_queue.empty() and self._playback_queue.empty():
                     self.signals.speech_state.emit(False, tr("status_ready"))
             finally:
+                self._last_synth_ts = time.monotonic()
                 if chunk_q is not None:
                     chunk_q.put(None)
 
@@ -5707,6 +5857,7 @@ class KokoroMainWindow(QMainWindow):
                 lead_target_sec = 0.24
                 lead_acc: list[tuple[np.ndarray, int]] = []
                 lead_sec = 0.0
+                pkt_idx = 0
                 if self.cpu_scheduler.is_active:
                     try:
                         alloc = self.cpu_scheduler.get_allocation(refresh=False)
@@ -5741,13 +5892,23 @@ class KokoroMainWindow(QMainWindow):
                     wav, sr = pkt
                     if wav.size == 0:
                         continue
+                    pkt_idx += 1
                     if need_lead_buf and not logged:
                         lead_acc.append((wav, sr))
                         lead_sec += wav.size / float(max(1, sr))
                         elapsed = time.monotonic() - utterance_t0
                         live_rtf = elapsed / max(lead_sec, 0.05)
-                        if lead_sec >= lead_target_sec and (
-                            live_rtf <= 1.15 or lead_sec >= 1.8 or elapsed >= 3.5
+                        should_hold_more = (
+                            (pkt_idx == 1 and elapsed >= 0.85 and live_rtf > 1.25)
+                            or (
+                                pkt_idx > 1
+                                and (lead_sec < lead_target_sec or live_rtf > 1.25)
+                            )
+                        )
+                        if (
+                            not should_hold_more
+                            or lead_sec >= 1.2
+                            or elapsed >= 2.4
                         ):
                             need_lead_buf = False
                             for lw, lsr in lead_acc:
@@ -5846,6 +6007,7 @@ class KokoroMainWindow(QMainWindow):
             self._restore_from_tray()
 
     def _restore_from_tray(self) -> None:
+        self._prewarm_after_idle(min_idle_sec=15.0, warm_monitor=False)
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.showNormal()
         self.raise_()
@@ -5860,7 +6022,7 @@ class KokoroMainWindow(QMainWindow):
             self._utterance_gen += 1
             self._drain_queue()
         self._cuda_cancel_event.set()
-        for tname in ("_save_timer", "_qss_debounce_timer", "_bg_ui_timer", "_eq_timer", "_cpu_ui_timer"):
+        for tname in ("_save_timer", "_qss_debounce_timer", "_bg_ui_timer", "_eq_timer", "_cpu_ui_timer", "_ws_keep_timer", "_audio_ui_refresh_timer"):
             tmr = getattr(self, tname, None)
             if tmr is not None and tmr.isActive():
                 tmr.stop()
